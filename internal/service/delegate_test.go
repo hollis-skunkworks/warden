@@ -63,10 +63,10 @@ delegates:
 	wantErr(t, h.svc.DisablePrincipal(h.ctx, as("app:other", service.KindApp), "agent:a", ""), service.ErrForbidden, "other disables")
 	h.enroll("agent:owned-elsewhere", "agent")
 	wantErr(t, h.svc.DisablePrincipal(h.ctx, registry, "agent:owned-elsewhere", ""), service.ErrForbidden, "delegate disables a principal it did not enroll")
-	if err := h.svc.DisablePrincipal(h.ctx, registry, "agent:a", "offboarded"); err != nil {
+	if err = h.svc.DisablePrincipal(h.ctx, registry, "agent:a", "offboarded"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := h.svc.Refresh(h.ctx, tok.RefreshToken, service.MintRequest{Audience: "messaging", Scopes: []string{"messaging.agent"}}); err == nil {
+	if _, err = h.svc.Refresh(h.ctx, tok.RefreshToken, service.MintRequest{Audience: "messaging", Scopes: []string{"messaging.agent"}}); err == nil {
 		t.Fatal("disabled principal still mints")
 	}
 	audit, err := h.svc.Audit(h.ctx, h.owner, "agent:a", 50)

@@ -108,7 +108,7 @@ func TestVerifyRejects(t *testing.T) {
 	}
 	// Flip one full character inside the signature (the last characters may carry only padding bits).
 	i := strings.LastIndex(tok, ".") + 10
-	flip := byte("A"[0])
+	flip := "A"[0]
 	if tok[i] == flip {
 		flip = "B"[0]
 	}
