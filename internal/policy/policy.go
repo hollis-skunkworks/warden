@@ -93,9 +93,76 @@ type Rule struct {
 
 // Rules is a parsed rules file.
 type Rules struct {
-	Version int    `yaml:"version"`
-	Default Tier   `yaml:"default"`
-	Rules   []Rule `yaml:"rules"`
+	Version   int        `yaml:"version"`
+	Default   Tier       `yaml:"default"`
+	Rules     []Rule     `yaml:"rules"`
+	Delegates []Delegate `yaml:"delegates"`
+}
+
+// Delegate lets one configured requester (an intermediary such as the Registry) enroll principals on
+// their behalf at ground tier: the principal's sub matches one of Principals, its kind is in Kinds, and
+// the first grant, if any, stays inside Grants for its audience. The fixed floors still run first
+// (re-enrollment, humans, admin or wildcard scopes, authority over Warden stay critical), sessions are
+// never delegated, and anything outside the delegate's sets falls through to the normal rules. With
+// Revoke the delegate may also disable the principals it enrolled.
+type Delegate struct {
+	ID          string `yaml:"id"`
+	Description string `yaml:"description"`
+	// Requester is the delegate's own sub (its Warden principal), never a human or an owner key.
+	Requester string `yaml:"requester"`
+	// Principals are exact subs or prefixes ending in "*" (agent:*, service:*).
+	Principals []string `yaml:"principals"`
+	Kinds      []string `yaml:"kinds"`
+	// Grants is the base scope set per audience the first grant may carry.
+	Grants map[string][]string `yaml:"grants"`
+	Revoke bool                `yaml:"revoke"`
+}
+
+// DelegateRulePrefix starts the Rule of a delegated decision ("delegate:<id>").
+const DelegateRulePrefix = "delegate:"
+
+func (d Delegate) covers(sub string) bool {
+	for _, p := range d.Principals {
+		if prefix, ok := strings.CutSuffix(p, "*"); ok {
+			if strings.HasPrefix(sub, prefix) && len(sub) > len(prefix) {
+				return true
+			}
+		} else if p == sub {
+			return true
+		}
+	}
+	return false
+}
+
+// delegation finds the delegate that may enroll f's principal at ground tier.
+func (r *Rules) delegation(f Facts) (Delegate, bool) {
+	if f.Action != ActionEnroll || f.Requester == "" || f.RequesterAdmin || f.RequesterKind == "human" || f.PrincipalExists ||
+		f.Kind == "session" || f.Kind == "human" || f.Requester == f.Principal {
+		return Delegate{}, false
+	}
+	for _, d := range r.Delegates {
+		if d.Requester != f.Requester || !d.covers(f.Principal) || !slices.Contains(d.Kinds, f.Kind) {
+			continue
+		}
+		if f.Audience == "" && len(f.Scopes) == 0 {
+			return d, true
+		}
+		if allowed, ok := d.Grants[f.Audience]; ok && len(f.Scopes) > 0 && subset(f.Scopes, allowed) {
+			return d, true
+		}
+	}
+	return Delegate{}, false
+}
+
+// MayRevoke reports whether requester is a delegate allowed to disable sub (one it may enroll). The
+// caller still checks that requester actually enrolled sub.
+func (r *Rules) MayRevoke(requester, sub string) (Delegate, bool) {
+	for _, d := range r.Delegates {
+		if d.Revoke && d.Requester == requester && d.covers(sub) {
+			return d, true
+		}
+	}
+	return Delegate{}, false
 }
 
 //go:embed default-rules.yaml
@@ -154,6 +221,39 @@ func Parse(b []byte) (*Rules, error) {
 			r.Rules[i].ApproverClass = "approve.credentials"
 		}
 	}
+	for i, d := range r.Delegates {
+		if d.ID == "" || seen["delegate:"+d.ID] {
+			return nil, fmt.Errorf("policy: delegates[%d]: a unique id is required", i)
+		}
+		seen["delegate:"+d.ID] = true
+		if strings.TrimSpace(d.Requester) == "" || strings.HasPrefix(d.Requester, "user:") || strings.HasPrefix(d.Requester, "human:") {
+			return nil, fmt.Errorf("policy: delegate %s: requester must be a workload principal's sub", d.ID)
+		}
+		if len(d.Principals) == 0 || len(d.Kinds) == 0 {
+			return nil, fmt.Errorf("policy: delegate %s: principals and kinds are required", d.ID)
+		}
+		for _, p := range d.Principals {
+			prefix, wild := strings.CutSuffix(p, "*")
+			if strings.Contains(prefix, "*") || (wild && len(prefix) < 2) || p == "" {
+				return nil, fmt.Errorf("policy: delegate %s: principal pattern %q must be a sub or a prefix ending in *", d.ID, p)
+			}
+		}
+		for _, k := range d.Kinds {
+			if k != "agent" && k != "app" && k != "machine" {
+				return nil, fmt.Errorf("policy: delegate %s: kinds must be agent, app or machine", d.ID)
+			}
+		}
+		for aud, sc := range d.Grants {
+			if aud == "" || len(sc) == 0 {
+				return nil, fmt.Errorf("policy: delegate %s: every grant needs an audience and scopes", d.ID)
+			}
+			for _, s := range sc {
+				if !strings.HasPrefix(s, aud+".") || strings.Contains(s, "*") {
+					return nil, fmt.Errorf("policy: delegate %s: scope %q must be %s.<verb> without a wildcard", d.ID, s, aud)
+				}
+			}
+		}
+	}
 	return &r, nil
 }
 
@@ -163,6 +263,9 @@ func validTier(t Tier) bool { return t == Ground || t == Elevated || t == Critic
 func (r *Rules) Classify(f Facts) Verdict {
 	if v, ok := floor(f); ok {
 		return v
+	}
+	if d, ok := r.delegation(f); ok {
+		return Verdict{Tier: Ground, Rule: DelegateRulePrefix + d.ID, Reason: "delegated enrollment by " + d.Requester}
 	}
 	for _, rule := range r.Rules {
 		if rule.matches(f) {

@@ -126,6 +126,40 @@ critical).
 
 Rollback: revoke the grant (`warden grants revoke`) and switch Surface back to its hand-issued key.
 
+## Delegated enrollment (an intermediary such as the Registry)
+
+An intermediary can enroll principals for the subjects it onboards: with its own Warden token, it calls
+`POST /api/v1/enroll` and passes the subject's sub. Without a delegate entry, that enrollment follows the
+normal rules (the starter rules make it elevated: `enroll-workload`). The owner opts in per intermediary in
+the rules file (`warden.policy_file`):
+
+```yaml
+delegates:
+  - id: registry-onboarding
+    description: the Registry enrolls the agents, services and MCP servers it onboards
+    requester: app:registry            # the delegate's own principal (never a human or an owner key)
+    principals: ["agent:*", "service:*", "mcp_server:*"]   # exact subs or prefixes ending in *
+    kinds: [agent, app]
+    grants:                            # the base scope set per audience a first grant may carry
+      messaging: [messaging.agent, messaging.mcp]
+    revoke: true                       # may disable the principals it enrolled
+```
+
+An enrollment from `requester` for a matching sub and kind is **ground tier** (rule
+`delegate:<id>`) when the first grant is empty or is inside `grants` for its audience. The fixed floors
+still run first: re-enrollment, humans, admin or wildcard scopes and authority over Warden stay critical,
+sessions are never delegated, and anything outside the sets falls through to the normal rules and
+Gatecrasher. The request records `evidence.delegated_by`, and the audit log has `enroll.delegated`. The
+subject collects its parent credential itself with the poll token: the delegate never holds it.
+
+With `revoke: true`, the delegate may `POST /api/v1/principals/disable` for a principal it enrolled
+through delegation. The service checks the approved enrollment request, not only the pattern. The audit
+row `principal.disable` carries `delegated: true` and the delegate. The delegate can follow its own
+requests with `GET /api/v1/requests` (requests it filed or that name it) and `GET /api/v1/requests/{id}`.
+
+To turn it off, remove the `delegates` entry and restart Warden. Principals already enrolled keep their
+grants until revoked.
+
 ## Postgres
 
 Warden keeps two kinds of data apart:

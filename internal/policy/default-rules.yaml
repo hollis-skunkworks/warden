@@ -50,3 +50,14 @@ rules:
     kinds: [session]
     tier: elevated
     approver_class: approve.enroll
+
+# Delegates (none by default). An intermediary that onboards workloads may enroll them at ground tier
+# inside its own sets; see docs/runbook.md "Delegated enrollment".
+# delegates:
+#   - id: registry-onboarding
+#     requester: app:registry
+#     principals: ["agent:*", "service:*", "mcp_server:*"]
+#     kinds: [agent, app]
+#     grants:
+#       messaging: [messaging.agent, messaging.mcp]
+#     revoke: true

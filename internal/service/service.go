@@ -163,6 +163,9 @@ func New(ctx context.Context, o Options) (*Service, error) {
 	return s, s.reloadDeny(ctx)
 }
 
+// SetRules replaces the policy rules (tests and a future reload). Not safe while requests are classified.
+func (s *Service) SetRules(r *policy.Rules) { s.rules = r }
+
 // Issuer is the iss of Warden's tokens.
 func (s *Service) Issuer() string { return s.cfg.Issuer }
 

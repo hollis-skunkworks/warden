@@ -104,6 +104,14 @@ Some floors are fixed in code and no rules file can lower them. These are always
 wildcard scopes, `user/*` data, authority over Warden itself, human principals, device sign-in,
 re-enrollment, and requests for another principal. A renewal inside an existing grant is always ground.
 
+### Delegated enrollment
+
+An intermediary that onboards workloads (the Registry) can be configured as a **delegate** in the rules
+file. It may enroll principals whose sub matches its patterns at ground tier when the first grant stays
+inside its configured base scopes per audience, and it may disable the principals it enrolled. Floors
+still apply, every action is audited as delegated, and the subject collects its own parent credential.
+See `docs/runbook.md` (Delegated enrollment).
+
 ## Authentication
 
 Every run enforces authentication, including on loopback. Configuration cannot turn it off. Warden's

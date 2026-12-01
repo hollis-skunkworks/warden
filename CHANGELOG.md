@@ -9,6 +9,15 @@ refuses a tag whose CHANGELOG has no heading for it.
 
 ## Unreleased
 
+### Added
+
+- Delegated enrollment: a `delegates` block in the rules file lets one configured requester (the
+  Registry's principal) enroll principals matching its sub patterns and kinds at ground tier when the first
+  grant stays inside its base scope set per audience. Floors still apply; requests carry
+  `evidence.delegated_by`, the audit log `enroll.delegated`. With `revoke: true` the delegate may disable
+  the principals it enrolled (`POST /api/v1/principals/disable` is now scope `warden.request` and checked
+  in the service; owners are unchanged).
+
 ### Changed
 
 - Warden's tables go in the named store `data` when it is configured (Postgres in production). The

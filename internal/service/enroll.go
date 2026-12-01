@@ -115,6 +115,9 @@ func (s *Service) Enroll(ctx context.Context, caller *Caller, in EnrollInput) (E
 		return Enrollment{}, err
 	}
 	r.Tier, r.Rule = string(v.Tier), v.Rule
+	if strings.HasPrefix(v.Rule, policy.DelegateRulePrefix) && caller != nil {
+		r.Evidence["delegated_by"] = caller.Sub
+	}
 	r.Status = string(approval.Pending)
 	if v.Tier == policy.Refused {
 		r.Status = string(approval.Denied)
@@ -149,6 +152,14 @@ func (s *Service) Enroll(ctx context.Context, caller *Caller, in EnrollInput) (E
 			}
 			if err := s.approve(ctx, r, by, "", nil); err != nil {
 				return Enrollment{}, err
+			}
+			if r.Evidence["delegated_by"] != "" {
+				if err := s.st.WriteTx(ctx, func(ctx context.Context, tx store.Tx) error {
+					return s.audit(ctx, tx, caller.Sub, "enroll.delegated", in.Sub, map[string]any{"delegated": true, "rule": v.Rule,
+						"kind": in.Kind, "audience": in.Audience, "scopes": norm, "request": r.ID})
+				}); err != nil {
+					return Enrollment{}, err
+				}
 			}
 			e.Status = "ready"
 		} else {
