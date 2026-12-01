@@ -48,7 +48,8 @@ func Routes(dev bool) []Route {
 		{http.MethodPost, "/api/v1/families/{id}/revoke", ScopeRequest},
 		{http.MethodPost, "/api/v1/enroll", ScopeRequest},
 		{http.MethodPost, "/api/v1/device/approve", ScopeAdmin},
-		{http.MethodPost, "/api/v1/principals/disable", ScopeAdmin},
+		// The owner, or a delegate for principals it enrolled (the service checks which).
+		{http.MethodPost, "/api/v1/principals/disable", ScopeRequest},
 		{http.MethodGet, "/api/v1/audit", ScopeAdmin},
 		{http.MethodPost, "/api/v1/keys/rotate", ScopeAdmin},
 	}

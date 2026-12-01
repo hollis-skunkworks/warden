@@ -106,10 +106,19 @@ func (s *Service) RevokeFamily(ctx context.Context, c Caller, id, reason string)
 }
 
 // DisablePrincipal is the owner cutting a principal off: disabled, every family revoked, sub denied for as
-// long as any token for it could live.
+// long as any token for it could live. A delegate (policy delegates, revoke: true) may disable a principal
+// it enrolled itself through delegation; that is audited as delegated.
 func (s *Service) DisablePrincipal(ctx context.Context, c Caller, sub, reason string) error {
+	delegated := false
 	if !c.Admin {
-		return ErrForbidden
+		ok, err := s.enrolledByDelegate(ctx, c, sub)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return ErrForbidden
+		}
+		delegated = true
 	}
 	reason = cleanText(firstNonEmpty(reason, "disabled by "+c.Sub), 256)
 	err := s.st.WriteTx(ctx, func(ctx context.Context, tx store.Tx) error {
@@ -148,12 +157,32 @@ func (s *Service) DisablePrincipal(ctx context.Context, c Caller, sub, reason st
 		if err := s.denyTx(ctx, tx, "sub", sub, s.now().Add(maxTTL+issuer.Leeway), reason); err != nil {
 			return err
 		}
-		return s.audit(ctx, tx, c.Sub, "principal.disable", sub, map[string]any{"reason": reason})
+		detail := map[string]any{"reason": reason}
+		if delegated {
+			detail["delegated"] = true
+			detail["delegate"] = c.Sub
+		}
+		return s.audit(ctx, tx, c.Sub, "principal.disable", sub, detail)
 	})
 	if err != nil {
 		return err
 	}
 	return s.reloadDeny(ctx)
+}
+
+// enrolledByDelegate reports whether c is a delegate allowed to revoke sub and actually enrolled it
+// through delegation (an approved enrollment it requested under a delegate rule).
+func (s *Service) enrolledByDelegate(ctx context.Context, c Caller, sub string) (bool, error) {
+	if c.Human || c.Kind == KindHuman {
+		return false, nil
+	}
+	if _, ok := s.rules.MayRevoke(c.Sub, sub); !ok {
+		return false, nil
+	}
+	var n int
+	err := s.st.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM requests WHERE action = 'enroll' AND principal = ? AND requester = ?
+		AND status = 'approved' AND rule LIKE 'delegate:%'`, sub, c.Sub).Scan(&n)
+	return n > 0, err
 }
 
 // AuditEntry is one audit row.
