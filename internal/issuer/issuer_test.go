@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -105,7 +106,13 @@ func TestVerifyRejects(t *testing.T) {
 	if _, err := ks.Verify(forged, "w", now); err == nil {
 		t.Error("token signed by another key ring accepted")
 	}
-	if _, err := ks.Verify(tok[:len(tok)-2]+"AA", "w", now); err == nil {
+	// Flip one full character inside the signature (the last characters may carry only padding bits).
+	i := strings.LastIndex(tok, ".") + 10
+	flip := byte("A"[0])
+	if tok[i] == flip {
+		flip = "B"[0]
+	}
+	if _, err := ks.Verify(tok[:i]+string(flip)+tok[i+1:], "w", now); err == nil {
 		t.Error("tampered signature accepted")
 	}
 }
