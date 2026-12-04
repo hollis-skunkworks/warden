@@ -111,6 +111,32 @@ A replayed parent credential revokes its family on its own. The audit log shows 
 reason `reuse detected`. The legitimate holder re-enrolls, and the owner approves it (re-enrollment is
 critical).
 
+## Connections and authority seats
+
+The connect page is `<public_url>/connect` (the default `verification_uri` for device codes too). It is a
+static page that calls the guarded API with the owner's identity session; a cookie write needs
+`X-Requested-With`, so a cross-site form cannot decide anything.
+
+```sh
+warden connect pending                              # open connection enrollments and device sign-ins
+warden connect approve req_…                        # or deny; the owner decides directly
+warden seat add app:basalisk-v3 --out FILE          # designate a seat; its key (a parent credential) goes to FILE once
+warden seat list                                    # designation time, last use, key last use, grants created
+warden seat revoke seat_… --revoke-grants           # stop the key at once; optionally revoke what it approved
+```
+
+A seat mints its Warden token with `audience=warden` and `scope=warden.connect warden.mcp warden.read
+warden.request` (ask for the scopes explicitly: the principal also holds the base grant). Seat calls send
+`Warden-On-Behalf-Of: <the signed-in user's id>`; a seat decision without it is refused (400).
+
+A seat may enroll new app principals, connect itself, and re-connect apps it enrolled. It may not hand a new
+credential for any other existing principal (that is a re-enrollment the owner approves), approve device
+sign-ins, rotate keys or disable principals. Seat grants and seat families follow the normal lifetimes
+(90 days at most), so a seat is re-designated before then.
+
+Rollback: `warden seat revoke <id> --revoke-grants` and revoke connection grants with `warden grants
+revoke`. The 00002 migration only adds a table and a column.
+
 ## Pilot: the Surface classifier's llm-gateway key
 
 1. The owner enrolls Surface (approved at once, because the owner asked):

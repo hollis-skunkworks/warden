@@ -12,39 +12,40 @@ import (
 )
 
 // RevokeGrant revokes a grant: it mints nothing more, and every unexpired token it minted is denied. The
-// grant's principal may revoke its own grant; the owner may revoke any.
+// grant's principal may revoke its own grant; the owner may revoke any; an authority seat may revoke the
+// grants it approved (a Disconnect), recorded with the person it acted for.
 func (s *Service) RevokeGrant(ctx context.Context, c Caller, id, reason string) (Grant, error) {
-	g, err := s.GetGrant(ctx, c, id)
+	g, err := scanGrant(s.st.Reader().QueryRowContext(ctx, `SELECT `+grantCols+` FROM grants WHERE id = ?`, id))
+	if errors.Is(err, sql.ErrNoRows) {
+		return Grant{}, ErrNotFound
+	}
 	if err != nil {
 		return Grant{}, err
+	}
+	var extra map[string]any
+	if !c.Admin && g.Principal != c.Sub {
+		seat, isSeat, xerr := s.seatFor(ctx, &c)
+		if xerr != nil {
+			return Grant{}, xerr
+		}
+		if !isSeat || g.Seat != seat.ID {
+			return Grant{}, ErrNotFound
+		}
+		extra = map[string]any{"seat": seat.ID, "decided_by": c.Sub, "on_behalf_of": c.OnBehalfOf}
 	}
 	if !g.RevokedAt.IsZero() {
 		return g, nil
 	}
 	reason = cleanText(firstNonEmpty(reason, "revoked by "+c.Sub), 256)
-	err = s.st.WriteTx(ctx, func(ctx context.Context, tx store.Tx) error {
-		now := s.now()
-		if _, err = tx.ExecContext(ctx, `UPDATE grants SET revoked_at = ?, revoke_reason = ? WHERE id = ? AND revoked_at IS NULL`, ts(now), reason, id); err != nil {
-			return err
-		}
-		var last sql.NullString
-		if err = tx.QueryRowContext(ctx, `SELECT MAX(expires_at) FROM minted WHERE grant_id = ?`, id).Scan(&last); err != nil {
-			return err
-		}
-		if until := nullTS(last); until.After(now) {
-			if err = s.denyTx(ctx, tx, "sub", "grant:"+id, until.Add(issuer.Leeway), reason); err != nil {
-				return err
-			}
-		}
-		return s.audit(ctx, tx, c.Sub, "grant.revoke", g.Principal, map[string]any{"grant": id, "reason": reason})
-	})
-	if err != nil {
+	if err = s.st.WriteTx(ctx, func(ctx context.Context, tx store.Tx) error {
+		return s.revokeGrantTx(ctx, tx, id, reason, c.Sub, extra)
+	}); err != nil {
 		return Grant{}, err
 	}
 	if err := s.reloadDeny(ctx); err != nil {
 		return Grant{}, err
 	}
-	return s.GetGrant(ctx, c, id)
+	return scanGrant(s.st.Reader().QueryRowContext(ctx, `SELECT `+grantCols+` FROM grants WHERE id = ?`, id))
 }
 
 // Family is a parent-credential family, safe to list (no secret, no hash).

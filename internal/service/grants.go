@@ -42,6 +42,11 @@ type Grant struct {
 	LastUsedAt  time.Time         `json:"last_used_at,omitzero"`
 	RevokedAt   time.Time         `json:"revoked_at,omitzero"`
 	Reason      string            `json:"revoke_reason,omitempty"`
+	// DecidedBy is who approved the grant (the owner, an authority seat's principal, or a policy rule);
+	// OnBehalfOf is the person an authority seat acted for, and Seat that seat's id. Read from Evidence.
+	DecidedBy  string `json:"decided_by,omitempty"`
+	OnBehalfOf string `json:"on_behalf_of,omitempty"`
+	Seat       string `json:"seat,omitempty"`
 }
 
 // Live reports whether g can mint at now.
@@ -100,6 +105,7 @@ func scanGrant(sc interface{ Scan(...any) error }) (Grant, error) {
 	_ = json.Unmarshal([]byte(cons), &g.Constraints)
 	_ = json.Unmarshal([]byte(ev), &g.Evidence)
 	g.CreatedAt, g.ExpiresAt, g.LastUsedAt, g.RevokedAt = parseTS(created), parseTS(expires), nullTS(used), nullTS(revoked)
+	g.DecidedBy, g.OnBehalfOf, g.Seat = g.Approver, g.Evidence["on_behalf_of"], g.Evidence["seat"]
 	return g, nil
 }
 
@@ -148,7 +154,7 @@ func (s *Service) insertGrant(ctx context.Context, tx store.Tx, ng newGrant) (Gr
 	}
 	g := Grant{ID: newID("grt"), Principal: ng.Principal, Audience: ng.Audience, Scopes: ng.Scopes, Constraints: ng.Constraints,
 		Tier: ng.Tier, Rule: ng.Rule, Approver: ng.Approver, ApprovalRef: ng.Approval, RequestID: ng.RequestID, Evidence: ng.Evidence,
-		CreatedAt: now, ExpiresAt: now.Add(ttl)}
+		CreatedAt: now, ExpiresAt: now.Add(ttl), DecidedBy: ng.Approver, OnBehalfOf: ng.Evidence["on_behalf_of"], Seat: ng.Evidence["seat"]}
 	_, err := tx.ExecContext(ctx, `INSERT INTO grants (id, principal, audience, scopes, constraints, tier, rule, approver, approval_ref,
 		request_id, evidence, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		g.ID, g.Principal, g.Audience, strings.Join(g.Scopes, " "), mustJSON(g.Constraints), g.Tier, g.Rule, g.Approver, g.ApprovalRef,
@@ -156,8 +162,15 @@ func (s *Service) insertGrant(ctx context.Context, tx store.Tx, ng newGrant) (Gr
 	if err != nil {
 		return Grant{}, err
 	}
-	return g, s.audit(ctx, tx, firstNonEmpty(ng.Approver, "warden"), "grant.create", g.Principal,
-		map[string]any{"grant": g.ID, "audience": g.Audience, "scopes": g.Scopes, "tier": g.Tier, "rule": g.Rule, "request": g.RequestID})
+	detail := map[string]any{"grant": g.ID, "audience": g.Audience, "scopes": g.Scopes, "tier": g.Tier, "rule": g.Rule, "request": g.RequestID,
+		"decided_by": firstNonEmpty(ng.Approver, "warden")}
+	if g.OnBehalfOf != "" {
+		detail["on_behalf_of"] = g.OnBehalfOf
+	}
+	if g.Seat != "" {
+		detail["seat"] = g.Seat
+	}
+	return g, s.audit(ctx, tx, firstNonEmpty(ng.Approver, "warden"), "grant.create", g.Principal, detail)
 }
 
 // baseGrant gives a new principal its Warden base scopes (policy.BaseScopes), so its parent credential

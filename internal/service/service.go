@@ -67,6 +67,9 @@ type Config struct {
 	// VerificationURI is where a person goes to approve a device code (Gatecrasher's card, or Warden's
 	// instructions page).
 	VerificationURI string
+	// ConnectURI is Warden's connect page, where the owner approves a connection by its user code. Default
+	// VerificationURI.
+	ConnectURI string
 	// GatecrasherIssuer is the iss of signed decisions.
 	GatecrasherIssuer string
 	// ApprovalOwner, when set, is the only decider Warden accepts for a critical request (Gatecrasher's owner
@@ -105,6 +108,9 @@ func (c *Config) defaults() {
 	set(&c.DeviceInterval, 5*time.Second)
 	if c.MaxPendingEnrollments <= 0 {
 		c.MaxPendingEnrollments = 100
+	}
+	if c.ConnectURI == "" {
+		c.ConnectURI = c.VerificationURI
 	}
 	if c.GatecrasherIssuer == "" {
 		c.GatecrasherIssuer = "gatecrasher"
@@ -184,6 +190,9 @@ type Caller struct {
 	Admin bool
 	// Human is the owner signed in through the identity module (or an owner API key).
 	Human bool
+	// OnBehalfOf is the person an authority seat acts for (the Warden-On-Behalf-Of header, taken from the
+	// app's signed-in owner session). Transports set it; it is recorded, never used to authorize.
+	OnBehalfOf string `json:"on_behalf_of,omitempty"`
 }
 
 // CallerFrom projects a libs auth principal. The identity module's owner and API keys carry ids

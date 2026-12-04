@@ -31,6 +31,9 @@ type Client struct {
 	// Bearer returns the credential for the management API (/api/v1/...): a Warden token for audience
 	// warden (Minter.Token) or an owner API key.
 	Bearer func(ctx context.Context) (string, error)
+	// OnBehalfOf, when set, names the signed-in person an authority seat acts for; it is sent as the
+	// Warden-On-Behalf-Of header on authenticated calls. Seats must set it.
+	OnBehalfOf func(ctx context.Context) string
 }
 
 // Error is a refusal from Warden. Code is the OAuth error or the API error code.
@@ -77,6 +80,11 @@ func (c *Client) do(ctx context.Context, method, path string, body io.Reader, ct
 			return xerr
 		}
 		req.Header.Set("Authorization", "Bearer "+tok)
+		if c.OnBehalfOf != nil {
+			if obo := c.OnBehalfOf(ctx); obo != "" {
+				req.Header.Set("Warden-On-Behalf-Of", obo)
+			}
+		}
 	}
 	resp, err := c.http().Do(req) //nolint:gosec // G704: the configured Warden URL
 	if err != nil {

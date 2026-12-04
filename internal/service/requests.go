@@ -35,10 +35,12 @@ type Request struct {
 	ApprovalID    string            `json:"approval_id,omitempty"`
 	DecidedBy     string            `json:"decided_by,omitempty"`
 	GrantID       string            `json:"grant_id,omitempty"`
-	CreatedAt     time.Time         `json:"created_at"`
-	UpdatedAt     time.Time         `json:"updated_at"`
-	ExpiresAt     time.Time         `json:"expires_at"`
-	digest        string
+	// OnBehalfOf is the person an authority seat decided for (from Evidence).
+	OnBehalfOf string    `json:"on_behalf_of,omitempty"`
+	CreatedAt  time.Time `json:"created_at"`
+	UpdatedAt  time.Time `json:"updated_at"`
+	ExpiresAt  time.Time `json:"expires_at"`
+	digest     string
 }
 
 // RequestInput is what a caller files.
@@ -67,6 +69,7 @@ func scanRequest(sc interface{ Scan(...any) error }) (Request, error) {
 	_ = json.Unmarshal([]byte(cons), &r.Constraints)
 	_ = json.Unmarshal([]byte(ev), &r.Evidence)
 	r.CreatedAt, r.UpdatedAt, r.ExpiresAt = parseTS(created), parseTS(updated), parseTS(expires)
+	r.OnBehalfOf = r.Evidence["on_behalf_of"]
 	return r, nil
 }
 
@@ -438,6 +441,22 @@ func (s *Service) Sync(ctx context.Context, id string, wait time.Duration) error
 
 // approve applies an approval: a grant, a ready enrollment, or an approved device code.
 func (s *Service) approve(ctx context.Context, r Request, by, decision string, n *approval.Narrowed) error {
+	return s.approveWith(ctx, r, by, decision, n, nil)
+}
+
+// approveWith is approve that also records extra evidence (an authority seat's decided_by and
+// on_behalf_of) on the request and on the grant it creates.
+func (s *Service) approveWith(ctx context.Context, r Request, by, decision string, n *approval.Narrowed, extra map[string]string) error {
+	if len(extra) > 0 {
+		ev := make(map[string]string, len(r.Evidence)+len(extra))
+		for k, v := range r.Evidence {
+			ev[k] = v
+		}
+		for k, v := range extra {
+			ev[k] = v
+		}
+		r.Evidence = ev
+	}
 	if n != nil {
 		if len(n.Scopes) > 0 {
 			r.Scopes = n.Scopes
@@ -466,8 +485,8 @@ func (s *Service) approve(ctx context.Context, r Request, by, decision string, n
 				return err
 			}
 		}
-		if _, err := tx.ExecContext(ctx, `UPDATE requests SET status = 'approved', decided_by = ?, decision = ?, grant_id = ?, updated_at = ?
-			WHERE id = ?`, by, decision, grantID, ts(s.now()), r.ID); err != nil {
+		if _, err := tx.ExecContext(ctx, `UPDATE requests SET status = 'approved', decided_by = ?, decision = ?, grant_id = ?, evidence = ?,
+			updated_at = ? WHERE id = ?`, by, decision, grantID, mustJSON(r.Evidence), ts(s.now()), r.ID); err != nil {
 			return err
 		}
 		return s.audit(ctx, tx, by, "request.approved", r.ID, map[string]any{"grant": grantID, "tier": r.Tier})

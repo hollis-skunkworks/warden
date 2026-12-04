@@ -16,7 +16,7 @@ the one issuer of their tokens. It does four things:
   references and short-lived tokens instead of real secrets. Milestone 1 ships the storage interface and
   the encryption, not the service.
 
-Status: experimental, milestone 1 (the core). Not deployed anywhere yet.
+Status: experimental, milestone 1 (the core). Deployed for the owner's fleet; see `docs/runbook.md`.
 
 ## What Warden is not
 
@@ -111,6 +111,24 @@ file. It may enroll principals whose sub matches its patterns at ground tier whe
 inside its configured base scopes per audience, and it may disable the principals it enrolled. Floors
 still apply, every action is audited as delegated, and the subject collects its own parent credential.
 See `docs/runbook.md` (Delegated enrollment).
+
+### Connections and authority seats
+
+An app connects to a service by enrolling with a `connection: {audience, scopes}`. Approval creates the
+principal (if new), the grant on the service and a fresh parent-credential family for that connection in
+one step. Two ways to approve:
+
+- **Connect page (headless).** A pending connection enrollment answers with a `user_code` and a
+  `verification_uri` (`<public_url>/connect?code=...`). The owner opens it, signs in with the identity
+  session and clicks Approve or Deny (owner-direct, no Gatecrasher card). Device codes use the same page.
+- **Authority seats.** The owner designates an app principal as a seat (`warden seat add app:<name>`). Its
+  key mints Warden tokens carrying `warden.connect`. A seat's decision counts as the owner's own only for
+  enrolling app principals and connection grants whose scopes are not admin or wildcard, not `warden.*`
+  and not user data; everything else is refused with 403. Every seat decision records `decided_by` (the
+  seat's principal) and `on_behalf_of` (the `Warden-On-Behalf-Of` header the seat sends) on the grant and
+  in the audit log. `warden seat list|revoke [--revoke-grants]` manage seats.
+
+See `docs/runbook.md` (Connections and authority seats).
 
 ## Authentication
 

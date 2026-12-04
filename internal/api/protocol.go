@@ -48,6 +48,8 @@ func (h *Handler) Mounts() []httphost.Mount {
 		open("POST /v1/enroll/{id}/poll", h.pollEnroll),
 		open("POST /v1/device/code", h.deviceCode),
 		open("GET /v1/device", h.deviceInfo),
+		open("GET /connect", h.connectPage),
+		open("GET /connect.js", h.connectScript),
 	}
 }
 
@@ -73,6 +75,9 @@ func (h *Handler) metadata(w http.ResponseWriter, _ *http.Request) {
 		// Warden extensions.
 		"denylist_uri":         b + "/v1/denylist",
 		"enrollment_endpoint":  b + "/v1/enroll",
+		"connect_uri":          b + "/connect",
+		"connections_endpoint": b + "/api/v1/connections/pending",
+		"seats_endpoint":       b + "/api/v1/seats",
 		"requests_endpoint":    b + "/api/v1/requests",
 		"access_token_ttl":     map[string]int{"agent": 900, "session": 900, "human": 900, "app": 3600, "machine": 3600},
 		"refresh_token_rotate": true,
@@ -263,8 +268,12 @@ func (h *Handler) pollEnroll(w http.ResponseWriter, r *http.Request) {
 		writeJSONRaw(w, http.StatusOK, e)
 		return
 	}
-	writeJSONRaw(w, http.StatusOK, map[string]any{"enrollment_id": e.ID, "status": e.Status, "sub": got.Sub, "kind": got.Kind,
-		"refresh_token": got.RefreshToken, "refresh_expires_at": got.RefreshExpiresAt, "family": got.Family})
+	out := map[string]any{"enrollment_id": e.ID, "status": e.Status, "sub": got.Sub, "kind": got.Kind,
+		"refresh_token": got.RefreshToken, "refresh_expires_at": got.RefreshExpiresAt, "family": got.Family}
+	if got.GrantID != "" {
+		out["grant_id"], out["audience"], out["scopes"] = got.GrantID, got.Audience, got.Scopes
+	}
+	writeJSONRaw(w, http.StatusOK, out)
 }
 
 func (h *Handler) deviceCode(w http.ResponseWriter, r *http.Request) {
