@@ -142,6 +142,67 @@ sub denied). Seat grants and seat families follow the normal lifetimes
 Rollback: `warden seat revoke <id> --revoke-grants` and revoke connection grants with `warden grants
 revoke`. The 00002 migration only adds a table and a column.
 
+## Recovering a rotation with an unknown outcome
+
+Parent credentials rotate on every mint, and presenting a spent parent revokes its whole family (every
+audience minted from that file, a seat's included). `client.Minter` therefore never presents a parent
+whose last rotation has an unknown outcome:
+
+- Under `<file>.lock` it writes `<file>.inflight` (fsync'd) before sending. The marker holds the start
+  time, the audience, the pid and a fingerprint (`sha256:` + 16 hex) of the parent it presented, never
+  the parent itself.
+- It removes the marker once the successor is durably installed (temp file, fsync, rename, directory
+  fsync), or when the refusal was **definite**:
+  - any HTTP 3xx/4xx answer. Warden mints and rotates in one transaction and writes nothing on a refusal;
+    its refusals are all 400 (`invalid_grant`, `invalid_scope`, `invalid_request`,
+    `unsupported_grant_type`). A replayed parent is a 400 `invalid_grant` too, after Warden revoked the
+    family; that is definite as well, and the parent is dead;
+  - a request that provably never left: it could not be built, the dial or DNS lookup failed, or the TLS
+    certificate was refused.
+- Everything else is **uncertain**, and the marker stays:
+  - a transport error once the request may have left (reset, EOF, timeout);
+  - a 5xx, since a proxy in front of Warden can answer 502/504 after Warden committed;
+  - a cut or unreadable 200, or a 200 without a next parent;
+  - a failure, or a crash, while saving the successor.
+- While the marker names the parent on file, every `Mint` by any Minter (any audience, any process,
+  after a restart) fails at once with `client.RotationUncertainError` (`errors.Is(err,
+  client.ErrRotationUncertain)`). It sends nothing. The error names the file and the marker and carries
+  no credential.
+
+**Telling the cases apart.** There is no safe probe that uses the parent, because presenting it is the
+hazard. Instead:
+
+| What you see | What happened | Do |
+|---|---|---|
+| A marker whose fingerprint differs from the file's parent | The file was replaced after the uncertain rotation (recovered, or a crash after the successor was saved) | Nothing: the next mint removes it |
+| A marker matching the file, `GET /api/v1/families?principal=<sub>` (owner token) shows the family revoked | The rotation landed and the parent was replayed (by another tool), or the family was revoked | Install a new parent (below) |
+| A marker matching the file, the family live, and `GET /api/v1/audit?subject=<sub>` shows no `family.create`/rotation activity at the marker's `started_at` | Most likely the request never landed. Note that rotations themselves are not audited (gap below) | Install a new parent (safe), or delete the marker to try the same parent once more. If it was spent, that one mint revokes the family |
+| A marker with no fingerprint (a timestamp: Surface's/Basalisk's `wardentoken` wrote it) | Same as the row before, for that tool | The same; it clears only when deleted |
+
+**Recovering** (preferred: always safe):
+1. Get a new parent for the principal and write it to the file (0600; `tokenfile.Write` or `warden ...
+   --out`). The Minter sees a new fingerprint and clears the marker itself.
+   - An enrolled app or agent: re-enroll (`warden enroll --sub <sub> --kind <kind> --out FILE`; the
+     owner approves a re-enrollment).
+   - An authority seat's key: `warden seat revoke <seat-id>` (optionally `--revoke-grants`), then
+     `warden seat add app:<name> --out FILE`. The app's own grants approved through the old seat are
+     revoked with `--revoke-grants`; re-grant them through the new seat.
+   - A connection made by enrollment (its own family): reconnect it in the app (Settings → Connections:
+     Disconnect, then Connect). The app writes the new parent.
+2. Revoke the old family if it may still be live: `warden` owner token, `POST /api/v1/families/<id>/revoke`
+   (family ids are on the poll/`seat add` answers and in `GET /api/v1/families`).
+
+Deleting the marker without installing a new parent is only for a request you have shown never reached
+Warden.
+
+**Proposed server check (not built).** Rotations are not audited, so an operator cannot prove a request
+"never landed". A family-level, parent-free check would close that gap. For example, `GET
+/api/v1/families/{id}` (owner, or the family's own principal on another family) answering `{revoked,
+generation, last_rotated_at}`, plus a `parent_fingerprint` of the active parent in the same 64-bit
+`sha256:` form the marker uses. With it, "the active parent's fingerprint equals the marker's" proves the
+rotation did not land, and the marker can be deleted safely. It needs the parents table to keep that
+fingerprint (it keeps a full hash today).
+
 ## Pilot: the Surface classifier's llm-gateway key
 
 1. The owner enrolls Surface (approved at once, because the owner asked):

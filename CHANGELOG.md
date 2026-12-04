@@ -9,6 +9,18 @@ refuses a tag whose CHANGELOG has no heading for it.
 
 ## Unreleased
 
+### Fixed
+
+- `client.Minter` never presents a parent whose last rotation has an unknown outcome (a lost answer after
+  Warden rotated would otherwise replay the spent parent and revoke the family). Under the file lock (plus a
+  process-wide mutex per file) it writes a durable `<file>.inflight` marker before sending and removes it
+  only once the successor is durably installed (temp, fsync, rename, directory fsync) or the refusal was
+  definite (3xx/4xx, or a request that never left). An uncertain outcome (transport error after sending,
+  5xx, cut/unreadable 200, failed save) leaves the marker, and every later mint on that file, by any
+  audience or process, fails at once with `client.RotationUncertainError` (`ErrRotationUncertain`) and no
+  network call. Installing a new parent clears it. `client.Definite` classifies refresh errors.
+  docs/runbook.md: recovery.
+
 ### Added
 
 - Connection enrollments (CW-20261120-0182): `POST /v1/enroll` and `/api/v1/enroll` take
