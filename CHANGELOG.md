@@ -9,6 +9,8 @@ refuses a tag whose CHANGELOG has no heading for it.
 
 ## Unreleased
 
+## [0.2.0] - 2026-12-04
+
 ### Fixed
 
 - `client.Minter` never presents a parent whose last rotation has an unknown outcome (a lost answer after
