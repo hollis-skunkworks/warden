@@ -160,15 +160,18 @@ whose last rotation has an unknown outcome:
   - a 3xx: redirects are refused on the token call (a 307/308 would re-POST the parent elsewhere), and
     Warden never redirects;
   - a request that provably never left: it could not be built; the dial or DNS lookup failed; the TLS
-    certificate was refused; or the request trace shows a connection was being obtained (or the deadline
-    passed) and **no header was written**.
+    certificate was refused; or the request trace shows the transport was looking for a connection
+    (`GetConn`) and **never handed one to the request** (no `GotConn`). A timeout or cancellation by
+    itself proves nothing (on HTTP/2 the request can still be flushed after RoundTrip returned), and a
+    transport that reports no trace events at all is never "never sent".
 - `invalid_grant` (400) means Warden refused the parent itself: spent, replayed (the family is then
   revoked), expired, or its principal disabled. The marker is rewritten with `"state":"dead"`. Every later
   mint fails at once with `client.ParentDeadError` (`errors.Is(err, client.ErrParentDead)`; `IsCode(err,
   "invalid_grant")` still holds) and sends nothing, until a new parent is installed.
 - The Client's HTTP client **must not retry** on its own. The Minter cannot see a retrying transport,
   which would present the parent twice. A custom RoundTripper that does not report through
-  `net/http/httptrace` is never classified "never sent" (that is conservative).
+  `net/http/httptrace` is never classified "never sent" (that is conservative). A client `Timeout` or a
+  context deadline that fires before the transport reports `GetConn` is uncertain too.
 - Everything else is **uncertain**, and the marker stays:
   - a transport error once the request may have left (reset, EOF, timeout);
   - a 5xx, since a proxy in front of Warden can answer 502/504 after Warden committed;
@@ -187,7 +190,7 @@ hazard. Instead:
 | A marker in this client's format whose fingerprint differs from the file's parent | The file was replaced after the uncertain rotation (recovered, or a crash after the successor was saved) | Nothing: the next mint removes it |
 | A marker matching the file, `GET /api/v1/families?principal=<sub>` (owner token) shows the family revoked | The rotation landed and the parent was replayed (by another tool), or the family was revoked | Install a new parent (below) |
 | A marker matching the file, the family live, and `GET /api/v1/audit?subject=<sub>` shows no `family.create`/rotation activity at the marker's `started_at` | Most likely the request never landed. Note that rotations themselves are not audited (gap below) | Install a new parent (safe), or delete the marker to try the same parent once more. If it was spent, that one mint revokes the family |
-| A marker with `"state":"dead"` | Warden refused the parent (invalid_grant) | Install a new parent |
+| A marker with `"state":"dead"` | Warden refused the parent (invalid_grant): spent, revoked, expired, or its principal disabled | Install a new parent. If the cause was a disabled principal and the owner re-enabled it (so the parent works again), delete the marker instead: the dead state does not clear on its own while the file is unchanged |
 | A marker not in this client's format (not `version` 1 with a `sha256:` + 16 lowercase hex fingerprint), e.g. a timestamp from Surface's/Basalisk's `wardentoken` | Unknown: another tool's uncertain rotation | Same as the "family live" row; it clears only when deleted |
 
 **Recovering** (preferred: always safe):

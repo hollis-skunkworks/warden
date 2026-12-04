@@ -204,16 +204,19 @@ func (m *Minter) MintToken(ctx context.Context) (Token, error) {
 			"parent_file", m.ParentFile, "marker", mark, "audience", m.Audience, "cause", cause)
 		return e
 	}
-	// The trace tells a request that never left (a connection was being obtained, or the deadline passed,
-	// and no header was written) from one that may have reached Warden.
-	var getConn, wrote atomic.Bool
+	// The trace proves a request never left only by positive evidence: the transport started looking for
+	// a connection (GetConn) and never handed one to this request (no GotConn). No trace events at all (a
+	// transport that does not report through httptrace) proves nothing, and neither does a timeout or a
+	// cancellation by itself: on HTTP/2 the writer can still flush the request after RoundTrip returned.
+	// The hooks may run on other goroutines, hence the atomics.
+	var getConn, gotConn atomic.Bool
 	tctx := httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
-		GetConn:      func(string) { getConn.Store(true) },
-		WroteHeaders: func() { wrote.Store(true) },
+		GetConn: func(string) { getConn.Store(true) },
+		GotConn: func(httptrace.GotConnInfo) { gotConn.Store(true) },
 	})
 	t, err := m.Client.Refresh(tctx, parent, m.Audience, m.Scopes, m.TTL)
 	if err != nil {
-		notSent := !wrote.Load() && !isHTTPAnswer(err) && (getConn.Load() || isTimeoutOrCanceled(err))
+		notSent := getConn.Load() && !gotConn.Load() && !isHTTPAnswer(err)
 		switch {
 		case DeadParent(err):
 			// Warden refused the parent itself (spent, revoked, expired, principal disabled): it will never
@@ -356,14 +359,6 @@ func Definite(err error) bool {
 func isHTTPAnswer(err error) bool {
 	var we *Error
 	return errors.As(err, &we)
-}
-
-func isTimeoutOrCanceled(err error) bool {
-	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-		return true
-	}
-	var ne net.Error
-	return errors.As(err, &ne) && ne.Timeout()
 }
 
 // errNotSent marks a failure before the request left this process.

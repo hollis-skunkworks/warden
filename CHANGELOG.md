@@ -16,7 +16,7 @@ refuses a tag whose CHANGELOG has no heading for it.
   process-wide mutex per file) it writes a durable `<file>.inflight` marker before sending and removes it
   only once the successor is durably installed (temp, fsync, rename, directory fsync) or the refusal was
   definite (a 4xx with Warden's OAuth error body, a refused redirect, or a request that never left, by
-  dial/DNS/TLS errors or by the httptrace showing no header written). An uncertain outcome (transport error
+  dial/DNS/TLS errors or by the httptrace showing GetConn without GotConn). An uncertain outcome (transport error
   after sending, 5xx, another 4xx, cut/unreadable 200, failed save) leaves the marker, and every later mint
   on that file, by any audience or process, fails at once with `client.RotationUncertainError`
   (`ErrRotationUncertain`) and no network call. `invalid_grant` marks the parent dead

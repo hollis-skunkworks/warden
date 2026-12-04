@@ -305,9 +305,9 @@ func TestForeign4xxIsUncertain(t *testing.T) {
 	}
 }
 
-// Review should-fix 1: a request canceled before it is sent never leaves the file stuck: a context
-// already done (no marker is written at all), and a client deadline that expires before a connection
-// (the trace shows no header was written).
+// Review should-fix 1: a request canceled before it is sent never leaves the file stuck. A context that is
+// already done writes no marker; a context canceled while the transport is still waiting for a connection
+// (GetConn without GotConn) is proven never sent.
 func TestCanceledBeforeSendingIsNotUncertain(t *testing.T) {
 	f := newFixture(t)
 	ctx, cancel := context.WithCancel(context.Background())
@@ -315,11 +315,18 @@ func TestCanceledBeforeSendingIsNotUncertain(t *testing.T) {
 	if _, err := f.minter("pipeline").MintToken(ctx); err == nil || errors.Is(err, ErrRotationUncertain) || f.marker() {
 		t.Fatalf("canceled context: %v marker=%v", err, f.marker())
 	}
+	// A dialer that blocks until the request is canceled: no connection is ever handed to the request.
+	blocked := &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}}
 	m := f.minter("pipeline")
-	m.Client.HTTP = &http.Client{Timeout: time.Nanosecond, Transport: f.net}
-	_, err := f.mint(m)
+	m.Client.HTTP = &http.Client{Transport: blocked}
+	wctx, wcancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer wcancel()
+	_, err := m.MintToken(wctx)
 	if err == nil || errors.Is(err, ErrRotationUncertain) || f.marker() {
-		t.Fatalf("1ns client timeout: %v marker=%v", err, f.marker())
+		t.Fatalf("canceled while waiting for a connection: %v marker=%v", err, f.marker())
 	}
 	if n := f.iss.calls.Load(); n != 0 {
 		t.Fatalf("issuer saw %d calls", n)
@@ -328,6 +335,62 @@ func TestCanceledBeforeSendingIsNotUncertain(t *testing.T) {
 		t.Fatalf("next mint: %v", err)
 	}
 }
+
+// A 1ns client timeout fires before the transport reports anything, so nothing proves the request never
+// left: it errs on the side of blocking (uncertain), and the issuer was never called.
+func TestClientTimeoutWithoutTraceEvidenceBlocks(t *testing.T) {
+	f := newFixture(t)
+	m := f.minter("pipeline")
+	m.Client.HTTP = &http.Client{Timeout: time.Nanosecond, Transport: f.net}
+	_, err := f.mint(m)
+	if errors.Is(err, ErrRotationUncertain) {
+		if !f.marker() {
+			t.Fatal("uncertain without a marker")
+		}
+	} else if err == nil || f.marker() {
+		t.Fatalf("1ns timeout: %v marker=%v", err, f.marker())
+	}
+	if n := f.iss.calls.Load(); n != 0 {
+		t.Fatalf("issuer saw %d calls", n)
+	}
+	t.Logf("1ns client timeout classified as: %v", errors.Is(err, ErrRotationUncertain))
+}
+
+// Review blocker: a transport that reports nothing through httptrace (tsnet, a unix socket, a wrapping
+// transport) sends the request, the issuer rotates, and it answers a timeout or a cancellation. That
+// proves nothing: the marker stays, and a fresh Minter presents nothing.
+func TestTimeoutFromSilentTransportIsUncertain(t *testing.T) {
+	for _, cause := range []error{context.DeadlineExceeded, context.Canceled} {
+		t.Run(cause.Error(), func(t *testing.T) {
+			f := newFixture(t)
+			silent := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				// Forward without the request's context (so without its trace), then lose the answer.
+				res, err := http.DefaultTransport.RoundTrip(r.Clone(context.Background()))
+				if err == nil {
+					_, _ = io.Copy(io.Discard, res.Body)
+					_ = res.Body.Close()
+				}
+				return nil, cause
+			})
+			m := f.minter("pipeline")
+			m.Client.HTTP = &http.Client{Transport: silent}
+			_, err := f.mint(m)
+			wantUncertain(t, err, f.file)
+			if f.iss.calls.Load() != 1 || !f.marker() {
+				t.Fatalf("calls %d marker %v", f.iss.calls.Load(), f.marker())
+			}
+			_, err = f.mint(f.minter("pipeline")) // a fresh Minter
+			wantUncertain(t, err, f.file)
+			if f.iss.calls.Load() != 1 || f.iss.revoked {
+				t.Fatalf("the spent parent was presented again (calls %d, revoked %v)", f.iss.calls.Load(), f.iss.revoked)
+			}
+		})
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
 // Review should-fix 2: only this package's own marker format can be stale; anything else blocks.
 func TestForeignMarkerFormatsBlock(t *testing.T) {
