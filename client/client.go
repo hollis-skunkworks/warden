@@ -21,13 +21,14 @@ import (
 	"time"
 
 	libauth "github.com/hollis-labs/libs/security/auth"
-	"github.com/hollis-labs/libs/security/secrets/tokenfile"
 )
 
 // Client talks to one Warden.
 type Client struct {
 	BaseURL string // e.g. http://127.0.0.1:18212
-	HTTP    *http.Client
+	// HTTP is the client for Warden. It must not retry requests on its own (a retrying transport would
+	// present a rotate-on-use parent twice; the Minter cannot see that). Redirects are refused on /v1/token.
+	HTTP *http.Client
 	// Bearer returns the credential for the management API (/api/v1/...): a Warden token for audience
 	// warden (Minter.Token) or an owner API key.
 	Bearer func(ctx context.Context) (string, error)
@@ -66,7 +67,7 @@ func (c *Client) http() *http.Client {
 func (c *Client) do(ctx context.Context, method, path string, body io.Reader, ctype string, auth bool, out any) error {
 	req, err := http.NewRequestWithContext(ctx, method, strings.TrimRight(c.BaseURL, "/")+path, body)
 	if err != nil {
-		return errors.New("warden: invalid URL")
+		return fmt.Errorf("warden: invalid URL: %w", errNotSent)
 	}
 	if ctype != "" {
 		req.Header.Set("Content-Type", ctype)
@@ -95,7 +96,7 @@ func (c *Client) do(ctx context.Context, method, path string, body io.Reader, ct
 		return fmt.Errorf("warden: %w", err)
 	}
 	defer func() { _ = resp.Body.Close() }()
-	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	raw, rerr := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if resp.StatusCode/100 != 2 {
 		var e struct {
 			Error            any    `json:"error"`
@@ -120,6 +121,9 @@ func (c *Client) do(ctx context.Context, method, path string, body io.Reader, ct
 			out.Code = http.StatusText(resp.StatusCode)
 		}
 		return out
+	}
+	if rerr != nil {
+		return errors.New("warden: the answer was cut off")
 	}
 	if out != nil {
 		if err := json.Unmarshal(raw, out); err != nil {
@@ -176,53 +180,14 @@ func (c *Client) Refresh(ctx context.Context, parent, audience string, scopes []
 	if ttl > 0 {
 		v.Set("ttl_seconds", strconv.Itoa(int(ttl.Seconds())))
 	}
+	// Never follow a redirect with a parent credential in the body: a 307/308 would re-POST it elsewhere.
+	hc := *c.http()
+	hc.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	cc := *c
+	cc.HTTP = &hc
 	var t Token
-	err := c.do(ctx, http.MethodPost, "/v1/token", strings.NewReader(v.Encode()), "application/x-www-form-urlencoded", false, &t)
+	err := cc.do(ctx, http.MethodPost, "/v1/token", strings.NewReader(v.Encode()), "application/x-www-form-urlencoded", false, &t)
 	return t, err
-}
-
-// Minter mints tokens for one audience from a parent-credential file, rotating the file on every use.
-type Minter struct {
-	Client     *Client
-	ParentFile string
-	Audience   string
-	Scopes     []string
-	TTL        time.Duration
-}
-
-// Mint implements libauth.MintFunc: use it as RefresherConfig.Mint.
-func (m *Minter) Mint(ctx context.Context) (libauth.Issued, error) {
-	t, err := m.MintToken(ctx)
-	if err != nil {
-		return libauth.Issued{}, err
-	}
-	return libauth.Issued{Token: t.AccessToken, ExpiresAt: t.ExpiresAt}, nil
-}
-
-// MintToken mints and returns the full answer (the next parent is already saved).
-func (m *Minter) MintToken(ctx context.Context) (Token, error) {
-	unlock, err := lockFile(m.ParentFile + ".lock")
-	if err != nil {
-		return Token{}, fmt.Errorf("warden: lock parent credential: %w", err)
-	}
-	defer unlock()
-	parent, err := tokenfile.Read(m.ParentFile)
-	if err != nil {
-		return Token{}, fmt.Errorf("warden: parent credential: %w", err)
-	}
-	t, err := m.Client.Refresh(ctx, parent, m.Audience, m.Scopes, m.TTL)
-	if err != nil {
-		return Token{}, err
-	}
-	if t.RefreshToken == "" {
-		return Token{}, errors.New("warden: the token answer carries no next parent credential")
-	}
-	if err := tokenfile.Write(m.ParentFile, t.RefreshToken); err != nil {
-		// The old parent is spent and the new one could not be saved: the caller must re-enroll.
-		return Token{}, fmt.Errorf("warden: could not save the rotated parent credential (re-enroll): %w", err)
-	}
-	t.RefreshToken = ""
-	return t, nil
 }
 
 // Refresher builds a libs auth Refresher over the minter (renews at two thirds of each token's life).

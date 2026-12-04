@@ -9,6 +9,25 @@ refuses a tag whose CHANGELOG has no heading for it.
 
 ## Unreleased
 
+### Fixed
+
+- `client.Minter` never presents a parent whose last rotation has an unknown outcome (a lost answer after
+  Warden rotated would otherwise replay the spent parent and revoke the family). Under the file lock (plus a
+  process-wide mutex per file) it writes a durable `<file>.inflight` marker before sending and removes it
+  only once the successor is durably installed (temp, fsync, rename, directory fsync) or the refusal was
+  definite (a 4xx with Warden's OAuth error body, a refused redirect, or a request that never left, by
+  dial/DNS/TLS errors or by the httptrace showing GetConn without GotConn). An uncertain outcome (transport error
+  after sending, 5xx, another 4xx, cut/unreadable 200, failed save) leaves the marker, and every later mint
+  on that file, by any audience or process, fails at once with `client.RotationUncertainError`
+  (`ErrRotationUncertain`) and no network call. `invalid_grant` marks the parent dead
+  (`client.ParentDeadError`, `ErrParentDead`): no further call until the file changes. Installing a new
+  parent clears either state; only markers in the client's own format are ever treated as stale. A done
+  context writes no marker; once the marker is written the rotation ignores the caller's cancellation and
+  runs on `Minter.SendTimeout` (default the HTTP client's timeout, else 30s), so it is saved even if the
+  caller gave up. Redirects are refused on `/v1/token`. `client.Definite` and
+  `client.DeadParent` classify refresh errors.
+  docs/runbook.md: recovery.
+
 ### Added
 
 - Connection enrollments (CW-20261120-0182): `POST /v1/enroll` and `/api/v1/enroll` take
