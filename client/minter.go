@@ -52,6 +52,24 @@ type Minter struct {
 	TTL        time.Duration
 	// Log gets operator messages (never a credential); nil: slog.Default().
 	Log *slog.Logger
+	// SendTimeout bounds a rotation once it started (the marker is written). The caller's context is
+	// honored only before that point: afterwards the rotation runs to completion on its own deadline, so a
+	// caller giving up (a shutdown, a short request deadline) does not leave the outcome unknown. Default
+	// the Client's HTTP timeout, else 30s.
+	SendTimeout time.Duration
+}
+
+// DefaultSendTimeout bounds a rotation when neither SendTimeout nor the HTTP client's Timeout is set.
+const DefaultSendTimeout = 30 * time.Second
+
+func (m *Minter) sendTimeout() time.Duration {
+	switch {
+	case m.SendTimeout > 0:
+		return m.SendTimeout
+	case m.Client != nil && m.Client.HTTP != nil && m.Client.HTTP.Timeout > 0:
+		return m.Client.HTTP.Timeout
+	}
+	return DefaultSendTimeout
 }
 
 // ErrRotationUncertain is the class of RotationUncertainError (errors.Is).
@@ -168,6 +186,11 @@ var (
 
 // MintToken mints and returns the full answer (the next parent is already saved).
 //
+// ctx is honored until the rotation starts (before the in-flight marker is written). Once started, the
+// rotation completes on the Minter's own deadline (SendTimeout) even if ctx ends, the successor is saved,
+// and the token is returned: the work is done and the token is valid, so a caller that gave up can still
+// use it (libs auth's Refresher stores it).
+//
 // The Client's HTTP client must not retry (a retrying transport would present the parent twice, which
 // the Minter cannot see). Redirects are refused on the token call.
 func (m *Minter) MintToken(ctx context.Context) (Token, error) {
@@ -210,7 +233,11 @@ func (m *Minter) MintToken(ctx context.Context) (Token, error) {
 	// cancellation by itself: on HTTP/2 the writer can still flush the request after RoundTrip returned.
 	// The hooks may run on other goroutines, hence the atomics.
 	var getConn, gotConn atomic.Bool
-	tctx := httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
+	// From here the caller's cancellation no longer applies: a rotation abandoned after the request left
+	// would leave the file wedged. It runs on its own deadline (SendTimeout) and is saved either way.
+	sctx, cancelSend := context.WithTimeout(context.WithoutCancel(ctx), m.sendTimeout())
+	defer cancelSend()
+	tctx := httptrace.WithClientTrace(sctx, &httptrace.ClientTrace{
 		GetConn: func(string) { getConn.Store(true) },
 		GotConn: func(httptrace.GotConnInfo) { gotConn.Store(true) },
 	})

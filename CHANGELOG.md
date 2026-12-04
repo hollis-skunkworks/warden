@@ -22,7 +22,9 @@ refuses a tag whose CHANGELOG has no heading for it.
   (`ErrRotationUncertain`) and no network call. `invalid_grant` marks the parent dead
   (`client.ParentDeadError`, `ErrParentDead`): no further call until the file changes. Installing a new
   parent clears either state; only markers in the client's own format are ever treated as stale. A done
-  context writes no marker. Redirects are refused on `/v1/token`. `client.Definite` and
+  context writes no marker; once the marker is written the rotation ignores the caller's cancellation and
+  runs on `Minter.SendTimeout` (default the HTTP client's timeout, else 30s), so it is saved even if the
+  caller gave up. Redirects are refused on `/v1/token`. `client.Definite` and
   `client.DeadParent` classify refresh errors.
   docs/runbook.md: recovery.
 

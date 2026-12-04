@@ -152,6 +152,10 @@ whose last rotation has an unknown outcome:
   time, the audience, the pid and a fingerprint (`sha256:` + 16 hex) of the parent it presented, never
   the parent itself.
 - A context that is already done never writes a marker.
+- The caller's context is honored only until the marker is written. From then on the rotation runs on the
+  Minter's own deadline (`Minter.SendTimeout`, default the HTTP client's `Timeout`, else 30s), detached
+  from the caller's cancellation. So a shutdown or a short request deadline mid-refresh still completes and
+  saves the rotation, and the caller gets the token. Only an answer slower than that deadline is uncertain.
 - It removes the marker once the successor is durably installed (temp file, fsync, rename, directory
   fsync), or when the refusal was **definite**:
   - a 4xx **with Warden's OAuth error body** (`invalid_scope`, `invalid_request`,

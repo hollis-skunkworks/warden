@@ -322,9 +322,8 @@ func TestCanceledBeforeSendingIsNotUncertain(t *testing.T) {
 	}}
 	m := f.minter("pipeline")
 	m.Client.HTTP = &http.Client{Transport: blocked}
-	wctx, wcancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
-	defer wcancel()
-	_, err := m.MintToken(wctx)
+	m.SendTimeout = 100 * time.Millisecond // the Minter's own deadline ends the wait for a connection
+	_, err := m.MintToken(context.Background())
 	if err == nil || errors.Is(err, ErrRotationUncertain) || f.marker() {
 		t.Fatalf("canceled while waiting for a connection: %v marker=%v", err, f.marker())
 	}
@@ -557,5 +556,57 @@ func TestRedact(t *testing.T) {
 	err := redact(errors.New(`Post "x": token wdn_p_abc-DEF_1 and wdn_e_zz and mysecret`), "mysecret")
 	if strings.Contains(err.Error(), "wdn_p_abc") || strings.Contains(err.Error(), "wdn_e_zz") || strings.Contains(err.Error(), "mysecret") {
 		t.Fatalf("not redacted: %v", err)
+	}
+}
+
+// Review should-fix: the caller giving up after the request left (a 50ms deadline against a 1s Warden)
+// does not wedge the file. The rotation completes on the Minter's own deadline, the successor is saved,
+// the marker cleared, and the caller still gets the token; the next Minter rotates normally.
+func TestCallerDeadlineDoesNotAbandonTheRotation(t *testing.T) {
+	f := newFixture(t)
+	slow := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(time.Second)
+		f.iss.ServeHTTP(w, r)
+	}))
+	defer slow.Close()
+	m := &Minter{Client: &Client{BaseURL: slow.URL}, ParentFile: f.file, Audience: "pipeline", Log: f.minter("").Log}
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	tok, err := m.MintToken(ctx)
+	if err != nil || tok.AccessToken == "" {
+		t.Fatalf("caller with a 50ms deadline: %+v %v", tok, err)
+	}
+	if ctx.Err() == nil {
+		t.Fatal("the caller's deadline did not pass during the rotation")
+	}
+	if f.marker() {
+		t.Fatal("marker kept after a completed rotation")
+	}
+	if got, _ := tokenfile.Read(f.file); got != f.iss.parent() {
+		t.Fatal("the successor was not saved")
+	}
+	calls := f.iss.calls.Load()
+	if _, err := f.mint(f.minter("pipeline")); err != nil || f.iss.reused || f.iss.revoked || f.iss.calls.Load() != calls+1 {
+		t.Fatalf("next Minter: %v reused=%v revoked=%v calls %d->%d", err, f.iss.reused, f.iss.revoked, calls, f.iss.calls.Load())
+	}
+}
+
+// An answer slower than the Minter's own deadline is still uncertain, and blocks.
+func TestAnswerSlowerThanSendTimeoutBlocks(t *testing.T) {
+	f := newFixture(t)
+	slow := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		f.iss.ServeHTTP(httptest.NewRecorder(), r) // Warden rotates...
+		time.Sleep(500 * time.Millisecond)         // ...and the answer comes too late
+	}))
+	defer slow.Close()
+	m := &Minter{Client: &Client{BaseURL: slow.URL}, ParentFile: f.file, Audience: "pipeline", SendTimeout: 100 * time.Millisecond,
+		Log: f.minter("").Log}
+	_, err := f.mint(m)
+	wantUncertain(t, err, f.file)
+	calls := f.iss.calls.Load()
+	_, err = f.mint(f.minter("pipeline"))
+	wantUncertain(t, err, f.file)
+	if f.iss.calls.Load() != calls || f.iss.reused {
+		t.Fatal("the spent parent was presented again")
 	}
 }
