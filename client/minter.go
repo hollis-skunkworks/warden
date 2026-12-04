@@ -12,10 +12,13 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
+	"net/http/httptrace"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	libauth "github.com/hollis-labs/libs/security/auth"
@@ -99,10 +102,27 @@ const MarkerSuffix = ".inflight"
 // tells whether the parent in the file is still the one that was presented.
 type marker struct {
 	Version   int       `json:"version"`
+	State     string    `json:"state,omitempty"` // inflight (outcome unknown) or dead (Warden refused the parent)
 	StartedAt time.Time `json:"started_at"`
 	Audience  string    `json:"audience,omitempty"`
 	Parent    string    `json:"parent_fingerprint"`
 	PID       int       `json:"pid"`
+}
+
+const (
+	markerVersion = 1
+	stateInflight = "inflight"
+	stateDead     = "dead"
+)
+
+var fingerprintRe = regexp.MustCompile(`^sha256:[0-9a-f]{16}$`)
+
+func writeMarker(path string, mk marker) error {
+	b, err := json.Marshal(mk)
+	if err != nil {
+		return err
+	}
+	return writeDurable(path, append(b, '\n'))
 }
 
 // fingerprint is not a credential: 64 bits of the parent's SHA-256, enough to notice it was replaced.
@@ -147,7 +167,13 @@ var (
 )
 
 // MintToken mints and returns the full answer (the next parent is already saved).
+//
+// The Client's HTTP client must not retry (a retrying transport would present the parent twice, which
+// the Minter cannot see). Redirects are refused on the token call.
 func (m *Minter) MintToken(ctx context.Context) (Token, error) {
+	if err := ctx.Err(); err != nil {
+		return Token{}, fmt.Errorf("warden: mint not started: %w", err)
+	}
 	mu := pathLock(m.ParentFile)
 	mu.Lock()
 	defer mu.Unlock()
@@ -164,9 +190,12 @@ func (m *Minter) MintToken(ctx context.Context) (Token, error) {
 	if err = m.checkMarker(mark, parent); err != nil {
 		return Token{}, err
 	}
+	if err = ctx.Err(); err != nil { // waited on the lock: still nothing sent, no marker written
+		return Token{}, fmt.Errorf("warden: mint not started: %w", err)
+	}
 	started := clock().UTC()
-	b, _ := json.Marshal(marker{Version: 1, StartedAt: started, Audience: m.Audience, Parent: fingerprint(parent), PID: os.Getpid()})
-	if err = writeDurable(mark, append(b, '\n')); err != nil {
+	if err = writeMarker(mark, marker{Version: markerVersion, State: stateInflight, StartedAt: started, Audience: m.Audience,
+		Parent: fingerprint(parent), PID: os.Getpid()}); err != nil {
 		return Token{}, fmt.Errorf("warden: write the in-flight marker %s (nothing was sent): %w", mark, redact(err, parent))
 	}
 	uncertain := func(cause string) error {
@@ -175,10 +204,29 @@ func (m *Minter) MintToken(ctx context.Context) (Token, error) {
 			"parent_file", m.ParentFile, "marker", mark, "audience", m.Audience, "cause", cause)
 		return e
 	}
-	t, err := m.Client.Refresh(ctx, parent, m.Audience, m.Scopes, m.TTL)
+	// The trace tells a request that never left (a connection was being obtained, or the deadline passed,
+	// and no header was written) from one that may have reached Warden.
+	var getConn, wrote atomic.Bool
+	tctx := httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
+		GetConn:      func(string) { getConn.Store(true) },
+		WroteHeaders: func() { wrote.Store(true) },
+	})
+	t, err := m.Client.Refresh(tctx, parent, m.Audience, m.Scopes, m.TTL)
 	if err != nil {
-		if Definite(err) {
-			// Warden (or something in front of it) refused before rotating: the parent is unchanged.
+		notSent := !wrote.Load() && !isHTTPAnswer(err) && (getConn.Load() || isTimeoutOrCanceled(err))
+		switch {
+		case DeadParent(err):
+			// Warden refused the parent itself (spent, revoked, expired, principal disabled): it will never
+			// work again. Record that, so no caller presents it again until the file changes.
+			if werr := writeMarker(mark, marker{Version: markerVersion, State: stateDead, StartedAt: started, Audience: m.Audience,
+				Parent: fingerprint(parent), PID: os.Getpid()}); werr != nil {
+				return Token{}, uncertain("Warden refused the parent but the marker could not be updated: " + redact(werr, parent).Error())
+			}
+			m.log().Error("warden: Warden refused the parent credential; minting from this file is stopped until a new parent is installed",
+				"parent_file", m.ParentFile, "marker", mark, "audience", m.Audience)
+			return Token{}, &ParentDeadError{ParentFile: m.ParentFile, Marker: mark, Cause: redact(err, parent)}
+		case notSent || Definite(err):
+			// Nothing rotated (Warden refused before rotating, or the request never left): unchanged parent.
 			if rerr := removeDurable(mark); rerr != nil {
 				return Token{}, uncertain("the refusal was definite but the marker could not be removed: " + redact(rerr, parent).Error())
 			}
@@ -201,8 +249,10 @@ func (m *Minter) MintToken(ctx context.Context) (Token, error) {
 	return t, nil
 }
 
-// checkMarker fails fast while a marker names the parent in the file. A marker naming another parent is
-// stale (the file was replaced since: an operator installed a new parent) and is removed.
+// checkMarker fails fast while a marker covers the parent in the file. Only a marker in this package's
+// own format (version 1, a sha256:<16 hex> fingerprint) that names ANOTHER parent is stale (the file was
+// replaced since: an operator installed a new parent) and removed. Anything else blocks: the same parent
+// (in flight or dead), or a marker another tool wrote.
 func (m *Minter) checkMarker(mark, parent string) error {
 	raw, err := os.ReadFile(mark) //nolint:gosec // G304: beside the configured parent file
 	if errors.Is(err, os.ErrNotExist) {
@@ -212,30 +262,78 @@ func (m *Minter) checkMarker(mark, parent string) error {
 		return fmt.Errorf("warden: read the in-flight marker %s: %w", mark, err)
 	}
 	var mk marker
-	if json.Unmarshal(raw, &mk) == nil && mk.Parent != "" && mk.Parent != fingerprint(parent) {
+	own := json.Unmarshal(raw, &mk) == nil && mk.Version == markerVersion && fingerprintRe.MatchString(mk.Parent) &&
+		(mk.State == stateInflight || mk.State == stateDead || mk.State == "")
+	if own && mk.Parent != fingerprint(parent) {
 		if err := removeDurable(mark); err != nil {
 			return fmt.Errorf("warden: remove the stale in-flight marker %s: %w", mark, err)
 		}
-		m.log().Info("warden: the parent file was replaced since an uncertain rotation; cleared its in-flight marker",
-			"parent_file", m.ParentFile, "marker", mark)
+		m.log().Info("warden: the parent file was replaced since; cleared its marker", "parent_file", m.ParentFile, "marker", mark)
 		return nil
 	}
-	// The same parent, or a marker without a fingerprint (another tool's): the parent may be spent.
+	if own && mk.State == stateDead {
+		return &ParentDeadError{ParentFile: m.ParentFile, Marker: mark}
+	}
+	if !own {
+		mk = marker{}
+	}
 	return &RotationUncertainError{ParentFile: m.ParentFile, Marker: mark, StartedAt: mk.StartedAt, Audience: mk.Audience}
 }
 
+// ErrParentDead is the class of ParentDeadError (errors.Is).
+var ErrParentDead = errors.New("warden: the parent credential is refused")
+
+// ParentDeadError says Warden refused the parent in a file (invalid_grant: spent, replayed and its family
+// revoked, expired, or its principal disabled). No Minter presents it again; installing a new parent in
+// the file clears the state.
+type ParentDeadError struct {
+	ParentFile, Marker string
+	// Cause is Warden's refusal (an *Error with code invalid_grant), nil when found on disk.
+	Cause error
+}
+
+func (e *ParentDeadError) Error() string {
+	msg := fmt.Sprintf("warden: Warden refused the parent credential in %s (spent, revoked, expired or its principal disabled); "+
+		"minting from it is stopped. Install a new parent in %s (re-enroll, `warden seat add`, or reconnect the app), which clears %s",
+		e.ParentFile, e.ParentFile, e.Marker)
+	if e.Cause != nil {
+		msg += ": " + e.Cause.Error()
+	}
+	return msg
+}
+
+// Is makes errors.Is(err, ErrParentDead) true.
+func (e *ParentDeadError) Is(target error) bool { return target == ErrParentDead }
+
+// Unwrap exposes Warden's refusal (IsCode(err, "invalid_grant")).
+func (e *ParentDeadError) Unwrap() error { return e.Cause }
+
+// wardenRefusals are the OAuth error codes Warden's /v1/token answers when it refused before rotating.
+var wardenRefusals = map[string]bool{"invalid_grant": true, "invalid_scope": true, "invalid_request": true, "unsupported_grant_type": true}
+
+// DeadParent reports whether Warden refused the parent itself (OAuth invalid_grant on a 400).
+func DeadParent(err error) bool {
+	var we *Error
+	return errors.As(err, &we) && we.Status == 400 && we.Code == "invalid_grant"
+}
+
 // Definite reports whether a failed refresh certainly did not rotate the parent, so presenting it again is
-// safe. Warden's /v1/token mints and rotates in one transaction and writes nothing else on a refusal; every
-// refusal is a 4xx (invalid_grant, invalid_scope, invalid_request, unsupported_grant_type: 400). A replayed
-// parent is also a 400 invalid_grant, after Warden revoked the family: that is definite too (the parent is
-// dead, and the next mint gets the same refusal). Anything that proves the request never reached Warden
-// (it was never built, the dial or DNS lookup failed, the TLS certificate was refused) is definite. A 5xx
-// is not (a proxy in front of Warden may answer 502/504 after Warden committed), nor is a transport error
-// once the request may have left, nor a 200 whose body is cut or unreadable.
+// safe (or, for invalid_grant, pointless). Warden's /v1/token mints and rotates in one transaction and
+// writes nothing on a refusal; its refusals are 400 with an OAuth error body (invalid_grant,
+// invalid_scope, invalid_request, unsupported_grant_type); a replayed parent is a 400 invalid_grant after
+// Warden revoked the family. So a 4xx is definite only with one of those codes; any other 4xx (a proxy's
+// or another server's) is not. A 3xx is definite: redirects are refused on the token call, so the parent
+// went nowhere else, and Warden never redirects. Anything that proves the request never left (it was
+// never built, the dial or DNS lookup failed, the TLS certificate was refused) is definite. A 5xx is not
+// (a proxy may answer 502/504 after Warden committed), nor a transport error once the request may have
+// left, nor a 200 whose body is cut or unreadable.
 func Definite(err error) bool {
 	var we *Error
 	if errors.As(err, &we) {
-		return we.Status >= 300 && we.Status < 500
+		if we.Status >= 300 && we.Status < 400 {
+			return true
+		}
+		return we.Status >= 400 && we.Status < 500 && wardenRefusals[we.Code]
 	}
 	if errors.Is(err, errNotSent) {
 		return true
@@ -253,6 +351,19 @@ func Definite(err error) bool {
 	var inv x509.CertificateInvalidError
 	var cv *tls.CertificateVerificationError
 	return errors.As(err, &unk) || errors.As(err, &host) || errors.As(err, &inv) || errors.As(err, &cv)
+}
+
+func isHTTPAnswer(err error) bool {
+	var we *Error
+	return errors.As(err, &we)
+}
+
+func isTimeoutOrCanceled(err error) bool {
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	var ne net.Error
+	return errors.As(err, &ne) && ne.Timeout()
 }
 
 // errNotSent marks a failure before the request left this process.
@@ -280,6 +391,13 @@ func redact(err error, secret string) error {
 	}
 	if !changed {
 		return err
+	}
+	var we *Error
+	if errors.As(err, &we) {
+		// Keep the type, status and code (errors.As, IsCode); only the text is cleaned.
+		c := *we
+		c.Message = redact(errors.New(we.Message), secret).Error()
+		return &c
 	}
 	return errors.New(msg)
 }

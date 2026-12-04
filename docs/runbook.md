@@ -151,14 +151,24 @@ whose last rotation has an unknown outcome:
 - Under `<file>.lock` it writes `<file>.inflight` (fsync'd) before sending. The marker holds the start
   time, the audience, the pid and a fingerprint (`sha256:` + 16 hex) of the parent it presented, never
   the parent itself.
+- A context that is already done never writes a marker.
 - It removes the marker once the successor is durably installed (temp file, fsync, rename, directory
   fsync), or when the refusal was **definite**:
-  - any HTTP 3xx/4xx answer. Warden mints and rotates in one transaction and writes nothing on a refusal;
-    its refusals are all 400 (`invalid_grant`, `invalid_scope`, `invalid_request`,
-    `unsupported_grant_type`). A replayed parent is a 400 `invalid_grant` too, after Warden revoked the
-    family; that is definite as well, and the parent is dead;
-  - a request that provably never left: it could not be built, the dial or DNS lookup failed, or the TLS
-    certificate was refused.
+  - a 4xx **with Warden's OAuth error body** (`invalid_scope`, `invalid_request`,
+    `unsupported_grant_type`). Warden mints and rotates in one transaction and writes nothing on a refusal.
+    Any other 4xx (a proxy's 403/404, an HTML page) is uncertain;
+  - a 3xx: redirects are refused on the token call (a 307/308 would re-POST the parent elsewhere), and
+    Warden never redirects;
+  - a request that provably never left: it could not be built; the dial or DNS lookup failed; the TLS
+    certificate was refused; or the request trace shows a connection was being obtained (or the deadline
+    passed) and **no header was written**.
+- `invalid_grant` (400) means Warden refused the parent itself: spent, replayed (the family is then
+  revoked), expired, or its principal disabled. The marker is rewritten with `"state":"dead"`. Every later
+  mint fails at once with `client.ParentDeadError` (`errors.Is(err, client.ErrParentDead)`; `IsCode(err,
+  "invalid_grant")` still holds) and sends nothing, until a new parent is installed.
+- The Client's HTTP client **must not retry** on its own. The Minter cannot see a retrying transport,
+  which would present the parent twice. A custom RoundTripper that does not report through
+  `net/http/httptrace` is never classified "never sent" (that is conservative).
 - Everything else is **uncertain**, and the marker stays:
   - a transport error once the request may have left (reset, EOF, timeout);
   - a 5xx, since a proxy in front of Warden can answer 502/504 after Warden committed;
@@ -174,10 +184,11 @@ hazard. Instead:
 
 | What you see | What happened | Do |
 |---|---|---|
-| A marker whose fingerprint differs from the file's parent | The file was replaced after the uncertain rotation (recovered, or a crash after the successor was saved) | Nothing: the next mint removes it |
+| A marker in this client's format whose fingerprint differs from the file's parent | The file was replaced after the uncertain rotation (recovered, or a crash after the successor was saved) | Nothing: the next mint removes it |
 | A marker matching the file, `GET /api/v1/families?principal=<sub>` (owner token) shows the family revoked | The rotation landed and the parent was replayed (by another tool), or the family was revoked | Install a new parent (below) |
 | A marker matching the file, the family live, and `GET /api/v1/audit?subject=<sub>` shows no `family.create`/rotation activity at the marker's `started_at` | Most likely the request never landed. Note that rotations themselves are not audited (gap below) | Install a new parent (safe), or delete the marker to try the same parent once more. If it was spent, that one mint revokes the family |
-| A marker with no fingerprint (a timestamp: Surface's/Basalisk's `wardentoken` wrote it) | Same as the row before, for that tool | The same; it clears only when deleted |
+| A marker with `"state":"dead"` | Warden refused the parent (invalid_grant) | Install a new parent |
+| A marker not in this client's format (not `version` 1 with a `sha256:` + 16 lowercase hex fingerprint), e.g. a timestamp from Surface's/Basalisk's `wardentoken` | Unknown: another tool's uncertain rotation | Same as the "family live" row; it clears only when deleted |
 
 **Recovering** (preferred: always safe):
 1. Get a new parent for the principal and write it to the file (0600; `tokenfile.Write` or `warden ...

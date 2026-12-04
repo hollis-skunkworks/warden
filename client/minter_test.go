@@ -16,6 +16,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/hollis-labs/libs/security/secrets/tokenfile"
 )
@@ -241,20 +242,131 @@ func TestAmbiguousAnswers(t *testing.T) {
 	}
 }
 
-// Definite refusals clear the marker: Warden's 4xx (nothing rotated), and a request that never left.
+// Definite refusals clear the marker: Warden's OAuth 4xx other than invalid_grant (nothing rotated), a
+// redirect (refused, so the parent went nowhere else), and a request that never left.
 func TestDefiniteRefusalsClearTheMarker(t *testing.T) {
 	f := newFixture(t)
-	_ = tokenfile.Write(f.file, "wdn_p_not-the-current-one")
-	_, err := f.mint(f.minter("pipeline"))
-	if !IsCode(err, "invalid_grant") || errors.Is(err, ErrRotationUncertain) || f.marker() {
-		t.Fatalf("4xx: %v marker=%v", err, f.marker())
+	other := httptest.NewServer(f.iss) // a redirect target that must never see the parent
+	defer other.Close()
+	var otherCalls atomic.Int64
+	other.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { otherCalls.Add(1); f.iss.ServeHTTP(w, r) })
+	for name, h := range map[string]http.HandlerFunc{
+		"invalid_scope": func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"error":"invalid_scope","error_description":"no live grant covers audience x"}`))
+		},
+		"307 redirect": func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, other.URL+"/v1/token", http.StatusTemporaryRedirect)
+		},
+	} {
+		srv := httptest.NewServer(h)
+		m := &Minter{Client: &Client{BaseURL: srv.URL}, ParentFile: f.file, Audience: "a", Log: f.minter("").Log}
+		_, err := f.mint(m)
+		srv.Close()
+		if err == nil || errors.Is(err, ErrRotationUncertain) || errors.Is(err, ErrParentDead) || f.marker() {
+			t.Fatalf("%s: %v marker=%v", name, err, f.marker())
+		}
+	}
+	if otherCalls.Load() != 0 {
+		t.Fatal("the redirect was followed with the parent")
 	}
 	ln, _ := net.Listen("tcp", "127.0.0.1:0")
 	addr := ln.Addr().String()
 	_ = ln.Close()
 	m := &Minter{Client: &Client{BaseURL: "http://" + addr}, ParentFile: f.file, Audience: "a", Log: f.minter("").Log}
-	if _, err = f.mint(m); err == nil || errors.Is(err, ErrRotationUncertain) || f.marker() {
+	if _, err := f.mint(m); err == nil || errors.Is(err, ErrRotationUncertain) || f.marker() {
 		t.Fatalf("dial failure: %v marker=%v", err, f.marker())
+	}
+	if _, err := f.mint(f.minter("pipeline")); err != nil {
+		t.Fatalf("the parent should still work: %v", err)
+	}
+}
+
+// A 4xx that is not Warden's OAuth refusal (a proxy's 403 or 404) proves nothing: uncertain.
+func TestForeign4xxIsUncertain(t *testing.T) {
+	for name, h := range map[string]http.HandlerFunc{
+		"404 html": func(w http.ResponseWriter, _ *http.Request) {
+			http.Error(w, "<html>not found</html>", http.StatusNotFound)
+		},
+		"403 json other code": func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte(`{"error":"forbidden"}`))
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			srv := httptest.NewServer(h)
+			defer srv.Close()
+			file := filepath.Join(t.TempDir(), "p")
+			_ = tokenfile.Write(file, "wdn_p_secret-two")
+			m := &Minter{Client: &Client{BaseURL: srv.URL}, ParentFile: file, Audience: "a", Log: slog.New(slog.NewTextHandler(io.Discard, nil))}
+			_, err := m.MintToken(context.Background())
+			wantUncertain(t, err, file)
+		})
+	}
+}
+
+// Review should-fix 1: a request canceled before it is sent never leaves the file stuck: a context
+// already done (no marker is written at all), and a client deadline that expires before a connection
+// (the trace shows no header was written).
+func TestCanceledBeforeSendingIsNotUncertain(t *testing.T) {
+	f := newFixture(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := f.minter("pipeline").MintToken(ctx); err == nil || errors.Is(err, ErrRotationUncertain) || f.marker() {
+		t.Fatalf("canceled context: %v marker=%v", err, f.marker())
+	}
+	m := f.minter("pipeline")
+	m.Client.HTTP = &http.Client{Timeout: time.Nanosecond, Transport: f.net}
+	_, err := f.mint(m)
+	if err == nil || errors.Is(err, ErrRotationUncertain) || f.marker() {
+		t.Fatalf("1ns client timeout: %v marker=%v", err, f.marker())
+	}
+	if n := f.iss.calls.Load(); n != 0 {
+		t.Fatalf("issuer saw %d calls", n)
+	}
+	if _, err := f.mint(f.minter("pipeline")); err != nil || f.iss.reused {
+		t.Fatalf("next mint: %v", err)
+	}
+}
+
+// Review should-fix 2: only this package's own marker format can be stale; anything else blocks.
+func TestForeignMarkerFormatsBlock(t *testing.T) {
+	f := newFixture(t)
+	for _, body := range []string{
+		`{"version":1,"parent_fingerprint":"sha256:` + strings.Repeat("AB", 32) + `"}`,
+		`{"version":2,"parent_fingerprint":"sha256:0123456789abcdef"}`,
+		`{"version":1,"parent_fingerprint":"md5:0123456789abcdef"}`,
+		`{"version":1,"state":"other","parent_fingerprint":"sha256:0123456789abcdef"}`,
+		"not json",
+	} {
+		_ = os.WriteFile(f.file+MarkerSuffix, []byte(body), 0o600)
+		_, err := f.mint(f.minter("pipeline"))
+		wantUncertain(t, err, f.file)
+		if !f.marker() || f.iss.calls.Load() != 0 {
+			t.Fatalf("marker %q: removed=%v calls=%d", body, !f.marker(), f.iss.calls.Load())
+		}
+	}
+}
+
+// After Warden refuses the parent itself (invalid_grant), no Minter presents it again until the file
+// changes: a typed error, no network call.
+func TestDeadParentFailsFast(t *testing.T) {
+	f := newFixture(t)
+	_ = tokenfile.Write(f.file, "wdn_p_not-the-current-one")
+	_, err := f.mint(f.minter("pipeline"))
+	if !errors.Is(err, ErrParentDead) || !IsCode(err, "invalid_grant") || !f.marker() {
+		t.Fatalf("refused parent: %v marker=%v", err, f.marker())
+	}
+	calls := f.iss.calls.Load()
+	for _, aud := range []string{"pipeline", "llm-gateway"} {
+		_, err = f.mint(f.minter(aud))
+		if !errors.Is(err, ErrParentDead) || f.iss.calls.Load() != calls {
+			t.Fatalf("%s: %v (calls %d -> %d)", aud, err, calls, f.iss.calls.Load())
+		}
+	}
+	_ = tokenfile.Write(f.file, f.iss.reenroll())
+	if _, err = f.mint(f.minter("pipeline")); err != nil || f.marker() {
+		t.Fatalf("after a new parent: %v", err)
 	}
 }
 
@@ -373,8 +485,12 @@ func TestOperatorRecovery(t *testing.T) {
 	}
 }
 
-// redact strips anything shaped like a Warden secret.
+// redact strips anything shaped like a Warden secret, and keeps Warden's error type and code.
 func TestRedact(t *testing.T) {
+	we := redact(&Error{Status: 400, Code: "invalid_grant", Message: "parent wdn_p_zzz refused"}, "")
+	if !IsCode(we, "invalid_grant") || strings.Contains(we.Error(), "wdn_p_zzz") {
+		t.Fatalf("redacted *Error: %v", we)
+	}
 	err := redact(errors.New(`Post "x": token wdn_p_abc-DEF_1 and wdn_e_zz and mysecret`), "mysecret")
 	if strings.Contains(err.Error(), "wdn_p_abc") || strings.Contains(err.Error(), "wdn_e_zz") || strings.Contains(err.Error(), "mysecret") {
 		t.Fatalf("not redacted: %v", err)

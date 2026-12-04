@@ -26,7 +26,9 @@ import (
 // Client talks to one Warden.
 type Client struct {
 	BaseURL string // e.g. http://127.0.0.1:18212
-	HTTP    *http.Client
+	// HTTP is the client for Warden. It must not retry requests on its own (a retrying transport would
+	// present a rotate-on-use parent twice; the Minter cannot see that). Redirects are refused on /v1/token.
+	HTTP *http.Client
 	// Bearer returns the credential for the management API (/api/v1/...): a Warden token for audience
 	// warden (Minter.Token) or an owner API key.
 	Bearer func(ctx context.Context) (string, error)
@@ -178,8 +180,13 @@ func (c *Client) Refresh(ctx context.Context, parent, audience string, scopes []
 	if ttl > 0 {
 		v.Set("ttl_seconds", strconv.Itoa(int(ttl.Seconds())))
 	}
+	// Never follow a redirect with a parent credential in the body: a 307/308 would re-POST it elsewhere.
+	hc := *c.http()
+	hc.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	cc := *c
+	cc.HTTP = &hc
 	var t Token
-	err := c.do(ctx, http.MethodPost, "/v1/token", strings.NewReader(v.Encode()), "application/x-www-form-urlencoded", false, &t)
+	err := cc.do(ctx, http.MethodPost, "/v1/token", strings.NewReader(v.Encode()), "application/x-www-form-urlencoded", false, &t)
 	return t, err
 }
 
