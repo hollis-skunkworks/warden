@@ -116,7 +116,7 @@ func seatRefusalFor(r Request, exists bool) string {
 	if policy.Action(r.Action) == policy.ActionDevice {
 		return "a device sign-in is approved by the owner"
 	}
-	if why := policy.SeatRefusal(policy.Facts{Action: policy.Action(r.Action), Kind: r.PrincipalKind, Audience: r.Audience, Scopes: r.Scopes}); why != "" {
+	if why := policy.SeatRefusal(policy.Facts{Action: policy.Action(r.Action), Principal: r.Principal, Kind: r.PrincipalKind, Audience: r.Audience, Scopes: r.Scopes}); why != "" {
 		return why
 	}
 	if exists {
@@ -127,7 +127,8 @@ func seatRefusalFor(r Request, exists bool) string {
 
 // DecideConnection approves (allow) or denies a pending connection enrollment or device sign-in by its
 // request id. The owner decides any of them directly (owner-direct, as on the connect page); an authority
-// seat decides the connection enrollments seatRefusalFor allows, recorded with decided_by and on_behalf_of.
+// seat decides the connection enrollments seatRefusalFor allows (new app principals only), recorded with
+// decided_by (the seat id) and on_behalf_of.
 func (s *Service) DecideConnection(ctx context.Context, c Caller, requestID string, allow bool) (Request, error) {
 	r, err := s.loadRequest(ctx, s.st.Reader(), requestID)
 	if err != nil {
@@ -160,35 +161,41 @@ func (s *Service) DecideConnection(ctx context.Context, c Caller, requestID stri
 	if !allow {
 		outcome = "denied"
 	}
+	changed := false
 	if isSeat {
 		_, exists, xerr := s.principal(ctx, s.st.Reader(), r.Principal)
 		if xerr != nil {
 			return Request{}, xerr
 		}
-		if why := seatRefusalFor(r, exists); why != "" && (allow || act == policy.ActionDevice) {
+		// A seat decides (approves or denies) only what it could approve, so it cannot quietly
+		// empty the owner's queue.
+		if why := seatRefusalFor(r, exists); why != "" {
 			return Request{}, wrap(ErrForbidden, "%s", why)
 		}
 		if c.OnBehalfOf == "" {
 			return Request{}, wrap(ErrInvalid, "an authority seat names the signed-in person it acts for (Warden-On-Behalf-Of)")
 		}
-		extra := map[string]string{"seat": seat.ID, "decided_by": c.Sub, "on_behalf_of": c.OnBehalfOf}
+		extra := map[string]string{"seat": seat.ID, "decided_by": seat.ID, "on_behalf_of": c.OnBehalfOf}
 		if allow {
-			err = s.approveWith(ctx, r, c.Sub, "", nil, extra)
+			changed, err = s.approveOnce(ctx, r, seat.ID, "", nil, extra, true)
 		} else {
-			err = s.finish(ctx, r.ID, string(approval.Denied), c.Sub, "")
+			changed, err = s.finishOnce(ctx, r.ID, string(approval.Denied), seat.ID, "")
 		}
-		if err == nil {
+		if err == nil && changed {
 			err = s.seatDecided(ctx, seat, c, r, outcome)
 		}
 	} else {
 		if allow {
-			err = s.approve(ctx, r, c.Sub, "", nil)
+			changed, err = s.approveOnce(ctx, r, c.Sub, "", nil, nil, false)
 		} else {
-			err = s.finish(ctx, r.ID, string(approval.Denied), c.Sub, "")
+			changed, err = s.finishOnce(ctx, r.ID, string(approval.Denied), c.Sub, "")
 		}
 	}
 	if err != nil {
 		return Request{}, err
+	}
+	if !changed {
+		return Request{}, wrap(ErrConflict, "request was decided meanwhile")
 	}
 	if s.approver != nil && r.ApprovalID != "" {
 		_ = s.approver.Withdraw(ctx, r.ApprovalID) // decided here; the Gatecrasher card is no longer needed

@@ -7,7 +7,8 @@
 -- A connection enrollment carries a short user code the owner (or an authority seat) types or follows to
 -- the connect page. Empty for enrollments that are not connections.
 ALTER TABLE enrollments ADD COLUMN user_code TEXT NOT NULL DEFAULT '';
-CREATE INDEX enrollments_user_code ON enrollments(user_code);
+-- Unique when set, so a code names one request (the connect page looks requests up by it).
+CREATE UNIQUE INDEX enrollments_user_code ON enrollments(user_code) WHERE user_code <> '';
 
 -- An authority seat: an app principal holding a warden.connect grant, designated by the owner. Its key is
 -- the parent credential family delivered at designation (stored here by id only; the secret is a hash in

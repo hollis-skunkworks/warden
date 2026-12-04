@@ -129,9 +129,14 @@ A seat mints its Warden token with `audience=warden` and `scope=warden.connect w
 warden.request` (ask for the scopes explicitly: the principal also holds the base grant). Seat calls send
 `Warden-On-Behalf-Of: <the signed-in user's id>`; a seat decision without it is refused (400).
 
-A seat may enroll new app principals, connect itself, and re-connect apps it enrolled. It may not hand a new
-credential for any other existing principal (that is a re-enrollment the owner approves), approve device
-sign-ins, rotate keys or disable principals. Seat grants and seat families follow the normal lifetimes
+A seat **admits new app principals only** (sub `app:<name>`, kind app): it never gets a credential family
+for a principal that already exists, itself or one it admitted included, because a new family mints every
+grant that principal holds. To connect itself or an app it admitted to another service, it files a grant
+(`POST /api/v1/requests`, optional `principal`) on the app's existing family, decided at once inside its
+limits. It may not approve or deny re-enrollments or device sign-ins, rotate keys or disable principals.
+Every seat decision records the **seat id** as `decided_by`. `warden seat revoke --revoke-grants` revokes
+every grant the seat approved and disables every principal it admitted (all their families revoked, their
+sub denied). Seat grants and seat families follow the normal lifetimes
 (90 days at most), so a seat is re-designated before then.
 
 Rollback: `warden seat revoke <id> --revoke-grants` and revoke connection grants with `warden grants

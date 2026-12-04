@@ -219,9 +219,32 @@ func (s *Service) CreateRequest(ctx context.Context, c Caller, in RequestInput) 
 	r := Request{ID: newID("req"), Action: string(policy.ActionGrant), Principal: sub, PrincipalKind: p.Kind, Requester: c.Sub,
 		Audience: in.Audience, Scopes: norm, TTLSeconds: int64(ttl.Seconds()), Constraints: in.Constraints,
 		Purpose: cleanText(in.Purpose, 1024), Evidence: ev}
-	v, err := s.classify(ctx, r.ID, policy.Facts{Action: policy.ActionGrant, Principal: sub, Kind: p.Kind, Requester: c.Sub,
+	f := policy.Facts{Action: policy.ActionGrant, Principal: sub, Kind: p.Kind, Requester: c.Sub,
 		RequesterKind: c.Kind, RequesterAdmin: c.Admin && c.Human, ParentOfPrincipal: p.Parent != "" && p.Parent == c.Sub,
-		Audience: in.Audience, Scopes: norm, TTL: ttl, Renewal: renewal})
+		Audience: in.Audience, Scopes: norm, TTL: ttl, Renewal: renewal}
+	// An authority seat grants connections, inside its limits, to itself and to the apps it
+	// admitted: on their existing credential families, never a new one.
+	seat, isSeat, err := s.seatFor(ctx, &c)
+	if err != nil {
+		return Request{}, err
+	}
+	if isSeat {
+		mine, xerr := s.seatOwns(ctx, seat, p)
+		if xerr != nil {
+			return Request{}, xerr
+		}
+		if mine {
+			if why := policy.SeatRefusal(policy.Facts{Action: f.Action, Principal: sub, Kind: p.Kind, Audience: f.Audience, Scopes: norm}); why != "" {
+				return Request{}, wrap(ErrForbidden, "%s", why)
+			}
+			if c.OnBehalfOf == "" {
+				return Request{}, wrap(ErrInvalid, "an authority seat names the signed-in person it acts for (Warden-On-Behalf-Of)")
+			}
+			f.RequesterSeat = true
+			r.Evidence["seat"], r.Evidence["decided_by"], r.Evidence["on_behalf_of"] = seat.ID, seat.ID, c.OnBehalfOf
+		}
+	}
+	v, err := s.classify(ctx, r.ID, f)
 	if err != nil {
 		return Request{}, err
 	}
@@ -233,11 +256,14 @@ func (s *Service) CreateRequest(ctx context.Context, c Caller, in RequestInput) 
 	switch {
 	case v.Tier == policy.Refused:
 		r.Status = string(approval.Denied)
-	case v.Tier == policy.Ground, v.Rule == "floor:owner-direct":
+	case v.Tier == policy.Ground, v.Rule == "floor:owner-direct", v.Rule == "floor:seat-direct":
 		r.Status = string(approval.Approved)
 		r.DecidedBy = "policy:" + v.Rule
-		if v.Rule == "floor:owner-direct" {
+		switch v.Rule {
+		case "floor:owner-direct":
 			r.DecidedBy = c.Sub
+		case "floor:seat-direct":
+			r.DecidedBy = seat.ID
 		}
 	default:
 		r.Status = string(approval.Pending)
@@ -263,6 +289,12 @@ func (s *Service) CreateRequest(ctx context.Context, c Caller, in RequestInput) 
 	if r.Status == string(approval.Pending) {
 		s.submit(ctx, &r)
 	}
+	if v.Rule == "floor:seat-direct" {
+		if err := s.seatDecided(ctx, seat, c, r, "approved"); err != nil {
+			return Request{}, err
+		}
+	}
+	r.OnBehalfOf = r.Evidence["on_behalf_of"]
 	return r, nil
 }
 
@@ -366,7 +398,15 @@ func (s *Service) Withdraw(ctx context.Context, c Caller, id string) (Request, e
 
 // finish moves a pending request to a terminal status that grants nothing.
 func (s *Service) finish(ctx context.Context, id, status, by, decision string) error {
-	return s.st.WriteTx(ctx, func(ctx context.Context, tx store.Tx) error {
+	_, err := s.finishOnce(ctx, id, status, by, decision)
+	return err
+}
+
+// finishOnce is finish that reports whether it changed the request (false: it was no longer pending).
+func (s *Service) finishOnce(ctx context.Context, id, status, by, decision string) (bool, error) {
+	changed := false
+	err := s.st.WriteTx(ctx, func(ctx context.Context, tx store.Tx) error {
+		changed = false
 		res, err := tx.ExecContext(ctx, `UPDATE requests SET status = ?, decided_by = ?, decision = ?, updated_at = ? WHERE id = ? AND status = 'pending'`,
 			status, by, decision, ts(s.now()), id)
 		if err != nil {
@@ -375,6 +415,7 @@ func (s *Service) finish(ctx context.Context, id, status, by, decision string) e
 		if n, _ := res.RowsAffected(); n == 0 {
 			return nil
 		}
+		changed = true
 		if _, err := tx.ExecContext(ctx, `UPDATE enrollments SET status = 'refused' WHERE request_id = ? AND status = 'pending'`, id); err != nil {
 			return err
 		}
@@ -387,6 +428,7 @@ func (s *Service) finish(ctx context.Context, id, status, by, decision string) e
 		}
 		return s.audit(ctx, tx, by, "request."+status, id, nil)
 	})
+	return changed && err == nil, err
 }
 
 // Sync checks Gatecrasher for one pending request, waiting up to wait, and applies a verified decision.
@@ -441,12 +483,17 @@ func (s *Service) Sync(ctx context.Context, id string, wait time.Duration) error
 
 // approve applies an approval: a grant, a ready enrollment, or an approved device code.
 func (s *Service) approve(ctx context.Context, r Request, by, decision string, n *approval.Narrowed) error {
-	return s.approveWith(ctx, r, by, decision, n, nil)
+	_, err := s.approveOnce(ctx, r, by, decision, n, nil, false)
+	return err
 }
 
-// approveWith is approve that also records extra evidence (an authority seat's decided_by and
-// on_behalf_of) on the request and on the grant it creates.
-func (s *Service) approveWith(ctx context.Context, r Request, by, decision string, n *approval.Narrowed, extra map[string]string) error {
+// approveOnce is approve that also records extra evidence (an authority seat's decided_by and
+// on_behalf_of) on the request and on the grant it creates, and reports whether it changed the
+// request (false: it was no longer pending). With newOnly an enrollment is refused (ErrForbidden)
+// when its principal exists by the time the transaction runs: an authority seat admits new
+// principals only, and never re-enables a disabled one.
+func (s *Service) approveOnce(ctx context.Context, r Request, by, decision string, n *approval.Narrowed, extra map[string]string,
+	newOnly bool) (bool, error) {
 	if len(extra) > 0 {
 		ev := make(map[string]string, len(r.Evidence)+len(extra))
 		for k, v := range r.Evidence {
@@ -465,10 +512,20 @@ func (s *Service) approveWith(ctx context.Context, r Request, by, decision strin
 			r.TTLSeconds = n.TTLSeconds
 		}
 	}
-	return s.st.WriteTx(ctx, func(ctx context.Context, tx store.Tx) error {
+	changed := false
+	err := s.st.WriteTx(ctx, func(ctx context.Context, tx store.Tx) error {
+		changed = false
 		cur, err := s.loadRequest(ctx, tx, r.ID)
 		if err != nil || cur.Status != string(approval.Pending) {
 			return err
+		}
+		if newOnly && policy.Action(r.Action) == policy.ActionEnroll {
+			if _, exists, xerr := s.principal(ctx, tx, r.Principal); xerr != nil || exists {
+				if xerr != nil {
+					return xerr
+				}
+				return wrap(ErrForbidden, "%s already exists; an authority seat admits new principals only", r.Principal)
+			}
 		}
 		grantID := ""
 		switch policy.Action(r.Action) {
@@ -489,8 +546,10 @@ func (s *Service) approveWith(ctx context.Context, r Request, by, decision strin
 			updated_at = ? WHERE id = ?`, by, decision, grantID, mustJSON(r.Evidence), ts(s.now()), r.ID); err != nil {
 			return err
 		}
+		changed = true
 		return s.audit(ctx, tx, by, "request.approved", r.ID, map[string]any{"grant": grantID, "tier": r.Tier})
 	})
+	return changed && err == nil, err
 }
 
 // RunWorker syncs pending requests until ctx ends.

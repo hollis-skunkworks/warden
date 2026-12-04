@@ -68,6 +68,9 @@ func (s *Service) Enroll(ctx context.Context, caller *Caller, in EnrollInput) (E
 	if !ValidKind(in.Kind) {
 		return Enrollment{}, wrap(ErrInvalid, "kind must be agent, session, machine, app or human")
 	}
+	if !kindMatchesSub(in.Sub, in.Kind) {
+		return Enrollment{}, wrap(ErrInvalid, "sub %s names another kind than %s", in.Sub, in.Kind)
+	}
 	if (in.Kind == KindSession) != (in.Parent != "") {
 		return Enrollment{}, wrap(ErrInvalid, "a session names its agent as parent, and only a session has a parent")
 	}
@@ -142,7 +145,7 @@ func (s *Service) Enroll(ctx context.Context, caller *Caller, in EnrollInput) (E
 			return Enrollment{}, err
 		}
 		f.RequesterSeat = true
-		r.Evidence["seat"], r.Evidence["decided_by"], r.Evidence["on_behalf_of"] = seat.ID, caller.Sub, caller.OnBehalfOf
+		r.Evidence["seat"], r.Evidence["decided_by"], r.Evidence["on_behalf_of"] = seat.ID, seat.ID, caller.OnBehalfOf
 	}
 	if connection {
 		r.Evidence["connection"] = "true"
@@ -201,12 +204,19 @@ func (s *Service) Enroll(ctx context.Context, caller *Caller, in EnrollInput) (E
 			by := "policy:" + v.Rule
 			if caller != nil && direct {
 				by = caller.Sub
+				if isSeat {
+					by = seat.ID
+				}
 				e.DecidedBy = by
 			}
-			if err := s.approve(ctx, r, by, "", nil); err != nil {
+			changed, err := s.approveOnce(ctx, r, by, "", nil, nil, isSeat)
+			if err != nil {
+				if isSeat && errors.Is(err, ErrForbidden) {
+					_ = s.finish(ctx, r.ID, string(approval.Denied), by, "")
+				}
 				return Enrollment{}, err
 			}
-			if v.Rule == "floor:seat-direct" {
+			if v.Rule == "floor:seat-direct" && changed {
 				e.OnBehalfOf = caller.OnBehalfOf
 				if err := s.seatDecided(ctx, seat, *caller, r, "approved"); err != nil {
 					return Enrollment{}, err
@@ -533,4 +543,21 @@ func connectURI(base, code string) string {
 		sep = "&"
 	}
 	return base + sep + "code=" + code
+}
+
+// kindMatchesSub refuses a sub whose prefix names another kind: app:x is an app, user:x and human:x
+// are people, agent:x an agent, and so on. A sub with another prefix (service:, mcp_server:) may be
+// any workload kind.
+func kindMatchesSub(sub, kind string) bool {
+	prefix, _, ok := strings.Cut(sub, ":")
+	if !ok {
+		return true
+	}
+	switch prefix {
+	case KindAgent, KindSession, KindMachine, KindApp:
+		return kind == prefix
+	case KindHuman, "user":
+		return kind == KindHuman
+	}
+	return true
 }

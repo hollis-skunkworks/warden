@@ -122,53 +122,61 @@ func (s *Service) DisablePrincipal(ctx context.Context, c Caller, sub, reason st
 		delegated = true
 	}
 	reason = cleanText(firstNonEmpty(reason, "disabled by "+c.Sub), 256)
-	err := s.st.WriteTx(ctx, func(ctx context.Context, tx store.Tx) error {
-		res, err := tx.ExecContext(ctx, `UPDATE principals SET disabled_at = ? WHERE sub = ? AND disabled_at IS NULL`, ts(s.now()), sub)
-		if err != nil {
-			return err
-		}
-		if n, _ := res.RowsAffected(); n == 0 {
-			if _, ok, xerr := s.principal(ctx, tx, sub); xerr != nil || !ok {
-				return ErrNotFound
-			}
-		}
-		rows, err := tx.QueryContext(ctx, `SELECT id FROM families WHERE principal = ? AND revoked_at IS NULL`, sub)
-		if err != nil {
-			return err
-		}
-		var fams []string
-		for rows.Next() {
-			var id string
-			if err := rows.Scan(&id); err != nil {
-				_ = rows.Close()
-				return err
-			}
-			fams = append(fams, id)
-		}
-		_ = rows.Close()
-		for _, f := range fams {
-			if err := s.revokeFamilyTx(ctx, tx, f, reason, c.Sub); err != nil {
-				return err
-			}
-		}
-		maxTTL := time.Duration(0)
-		for _, d := range s.cfg.AccessTTL {
-			maxTTL = max(maxTTL, d)
-		}
-		if err := s.denyTx(ctx, tx, "sub", sub, s.now().Add(maxTTL+issuer.Leeway), reason); err != nil {
-			return err
-		}
-		detail := map[string]any{"reason": reason}
-		if delegated {
-			detail["delegated"] = true
-			detail["delegate"] = c.Sub
-		}
-		return s.audit(ctx, tx, c.Sub, "principal.disable", sub, detail)
-	})
-	if err != nil {
+	var detail map[string]any
+	if delegated {
+		detail = map[string]any{"delegated": true, "delegate": c.Sub}
+	}
+	if err := s.st.WriteTx(ctx, func(ctx context.Context, tx store.Tx) error {
+		return s.disableTx(ctx, tx, sub, reason, c.Sub, detail)
+	}); err != nil {
 		return err
 	}
 	return s.reloadDeny(ctx)
+}
+
+// disableTx disables sub inside tx: every family revoked, sub denied for as long as any token for it
+// could live. extra joins the audit detail.
+func (s *Service) disableTx(ctx context.Context, tx store.Tx, sub, reason, actor string, extra map[string]any) error {
+	res, err := tx.ExecContext(ctx, `UPDATE principals SET disabled_at = ? WHERE sub = ? AND disabled_at IS NULL`, ts(s.now()), sub)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		if _, ok, xerr := s.principal(ctx, tx, sub); xerr != nil || !ok {
+			return ErrNotFound
+		}
+	}
+	rows, err := tx.QueryContext(ctx, `SELECT id FROM families WHERE principal = ? AND revoked_at IS NULL`, sub)
+	if err != nil {
+		return err
+	}
+	var fams []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		fams = append(fams, id)
+	}
+	_ = rows.Close()
+	for _, f := range fams {
+		if err := s.revokeFamilyTx(ctx, tx, f, reason, actor); err != nil {
+			return err
+		}
+	}
+	maxTTL := time.Duration(0)
+	for _, d := range s.cfg.AccessTTL {
+		maxTTL = max(maxTTL, d)
+	}
+	if err := s.denyTx(ctx, tx, "sub", sub, s.now().Add(maxTTL+issuer.Leeway), reason); err != nil {
+		return err
+	}
+	detail := map[string]any{"reason": reason}
+	for k, v := range extra {
+		detail[k] = v
+	}
+	return s.audit(ctx, tx, actor, "principal.disable", sub, detail)
 }
 
 // enrolledByDelegate reports whether c is a delegate allowed to revoke sub and actually enrolled it

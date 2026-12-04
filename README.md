@@ -126,7 +126,9 @@ one step. Two ways to approve:
   enrolling app principals and connection grants whose scopes are not admin or wildcard, not `warden.*`
   and not user data; everything else is refused with 403. Every seat decision records `decided_by` (the
   seat's principal) and `on_behalf_of` (the `Warden-On-Behalf-Of` header the seat sends) on the grant and
-  in the audit log. `warden seat list|revoke [--revoke-grants]` manage seats.
+  in the audit log. A seat admits new `app:` principals only and connects existing ones (itself, apps
+  it admitted) with grants on their own families, never a new family. `warden seat list|revoke
+  [--revoke-grants]` manage seats; revoking with grants also disables what the seat admitted.
 
 See `docs/runbook.md` (Connections and authority seats).
 

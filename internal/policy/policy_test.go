@@ -100,7 +100,8 @@ func TestSeatDirectFloor(t *testing.T) {
 		"admin":     func(f *policy.Facts) { f.Scopes = []string{"tesseract.admin"} },
 		"user data": func(f *policy.Facts) { f.Scopes = []string{"tesseract.user"} },
 		"warden":    func(f *policy.Facts) { f.Audience, f.Scopes = "warden", []string{"warden.connect"} },
-		"grant":     func(f *policy.Facts) { f.Action = policy.ActionGrant },
+		"device":    func(f *policy.Facts) { f.Action = policy.ActionDevice },
+		"user sub":  func(f *policy.Facts) { f.Principal = "user:1" },
 		"not seat":  func(f *policy.Facts) { f.RequesterSeat = false },
 	} {
 		f := base

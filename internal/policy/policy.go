@@ -67,14 +67,16 @@ type Facts struct {
 const SeatScope = "warden.connect"
 
 // SeatRefusal says why an authority seat may not decide f on the owner's behalf, or "" when it may. A seat
-// decides only enrollments of app principals and connection grants whose scopes are not admin or wildcard,
-// do not touch Warden itself and do not cover user/* data; never a human principal.
+// decides only enrollments and grants of app principals (kind app and sub app:<name>) whose scopes are not
+// admin or wildcard, do not touch Warden itself and do not cover user/* data; never a human principal.
+// The host adds what the facts cannot show: a seat admits new principals only, and grants only to itself
+// and the apps it admitted.
 func SeatRefusal(f Facts) string {
-	if f.Action != ActionEnroll {
-		return "an authority seat decides connection enrollments only"
+	if f.Action != ActionEnroll && f.Action != ActionGrant {
+		return "an authority seat decides connection enrollments and grants only"
 	}
-	if f.Kind != "app" {
-		return "an authority seat enrolls app principals only"
+	if f.Kind != "app" || !strings.HasPrefix(f.Principal, "app:") {
+		return "an authority seat connects app principals (app:<name>) only"
 	}
 	if f.Audience == "warden" {
 		return "an authority seat cannot grant authority over Warden"

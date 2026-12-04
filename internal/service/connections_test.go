@@ -134,7 +134,7 @@ func TestSeatConnectsAtOnce(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if e.Status != "ready" || e.DecidedBy != "app:basalisk" || e.OnBehalfOf != "user:1" || e.UserCode != "" {
+	if e.Status != "ready" || e.DecidedBy != k.Seat.ID || e.OnBehalfOf != "user:1" || e.UserCode != "" {
 		t.Fatalf("seat enrollment: %+v", e)
 	}
 	_, col, err := h.svc.PollEnrollment(h.ctx, e.ID, e.PollToken)
@@ -145,7 +145,7 @@ func TestSeatConnectsAtOnce(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if g.DecidedBy != "app:basalisk" || g.OnBehalfOf != "user:1" || g.Seat != k.Seat.ID || g.Rule != "floor:seat-direct" {
+	if g.DecidedBy != k.Seat.ID || g.OnBehalfOf != "user:1" || g.Seat != k.Seat.ID || g.Rule != "floor:seat-direct" {
 		t.Fatalf("grant: %+v", g)
 	}
 	es, err := h.svc.Audit(h.ctx, h.owner, "app:x", 100)
@@ -159,20 +159,30 @@ func TestSeatConnectsAtOnce(t *testing.T) {
 		}
 		var d map[string]any
 		_ = json.Unmarshal([]byte(a.Detail), &d)
-		seen = a.Actor == "app:basalisk" && d["decided_by"] == "app:basalisk" && d["on_behalf_of"] == "user:1" && d["seat"] == k.Seat.ID
+		seen = a.Actor == "app:basalisk" && d["decided_by"] == k.Seat.ID && d["on_behalf_of"] == "user:1" && d["seat"] == k.Seat.ID
 	}
 	if !seen {
 		t.Fatalf("no seat.decide audit row with decided_by and on_behalf_of: %+v", es)
 	}
-	// The seat connecting itself: a fresh family for its own principal.
-	self := service.EnrollInput{Sub: "app:basalisk", Kind: service.KindApp, Connection: &service.ConnectionInput{Audience: "pipeline",
-		Scopes: []string{"pipeline.capture", "pipeline.read"}}, TTLSeconds: 90 * 86400}
-	if e, err = h.svc.Enroll(h.ctx, &seat, self); err != nil || e.Status != "ready" {
-		t.Fatalf("seat self-connection: %+v %v", e, err)
+	// The seat connects itself with a grant on its own family (never a new family): its key then
+	// mints pipeline tokens.
+	self, err := h.svc.CreateRequest(h.ctx, seat, service.RequestInput{Audience: "pipeline", Scopes: []string{"pipeline.capture", "pipeline.read"},
+		TTLSeconds: 90 * 86400})
+	if err != nil || self.Status != "approved" || self.DecidedBy != k.Seat.ID || self.OnBehalfOf != "user:1" || self.Rule != "floor:seat-direct" {
+		t.Fatalf("seat self-connection: %+v %v", self, err)
 	}
-	// And re-connecting an app it enrolled.
-	if e, err = h.svc.Enroll(h.ctx, &seat, connectionEnroll("app:x")); err != nil || e.Status != "ready" {
-		t.Fatalf("seat re-connect of its own app: %+v %v", e, err)
+	if tok := h.refresh(k.RefreshToken, "pipeline", "pipeline.capture"); tok.Sub != "app:basalisk" {
+		t.Fatalf("seat key mints for pipeline: %+v", tok)
+	}
+	// Re-connecting an app it admitted: a grant, at once, on the app's own family.
+	if r, rerr := h.svc.CreateRequest(h.ctx, seat, service.RequestInput{Principal: "app:x", Audience: "search", Scopes: []string{"search.read"}}); rerr != nil ||
+		r.Status != "approved" || r.DecidedBy != k.Seat.ID {
+		t.Fatalf("seat grants its own app: %+v %v", r, rerr)
+	}
+	// Never a new family for an existing principal, itself or one it admitted.
+	for _, sub := range []string{"app:basalisk", "app:x"} {
+		_, err = h.svc.Enroll(h.ctx, &seat, service.EnrollInput{Sub: sub, Kind: service.KindApp})
+		wantErr(t, err, service.ErrForbidden, "seat re-enrolls "+sub)
 	}
 	// The seat may disconnect (revoke) a grant it approved, and no other.
 	if g, rerr := h.svc.RevokeGrant(h.ctx, seat, col.GrantID, "disconnect"); rerr != nil || g.RevokedAt.IsZero() {
@@ -231,7 +241,7 @@ func TestSeatLimits(t *testing.T) {
 // for an existing principal.
 func TestSeatApprovesPending(t *testing.T) {
 	h := newHarness(t)
-	h.designate("app:basalisk")
+	k := h.designate("app:basalisk")
 	seat := seatCaller("app:basalisk")
 	e, err := h.svc.Enroll(h.ctx, nil, connectionEnroll("app:torque"))
 	if err != nil {
@@ -241,7 +251,7 @@ func TestSeatApprovesPending(t *testing.T) {
 		t.Fatalf("seat pending list: %+v", ps)
 	}
 	r, err := h.svc.DecideConnection(h.ctx, seat, e.RequestID, true)
-	if err != nil || r.Status != "approved" || r.DecidedBy != "app:basalisk" || r.OnBehalfOf != "user:1" {
+	if err != nil || r.Status != "approved" || r.DecidedBy != k.Seat.ID || r.OnBehalfOf != "user:1" {
 		t.Fatalf("seat approve: %+v %v", r, err)
 	}
 	h.enroll("app:existing", service.KindApp)
@@ -255,6 +265,12 @@ func TestSeatApprovesPending(t *testing.T) {
 	}
 	_, err = h.svc.DecideConnection(h.ctx, seat, e2.RequestID, true)
 	wantErr(t, err, service.ErrForbidden, "seat approves a re-enrollment")
+	// Nor may it deny what it could not approve (the owner's queue is the owner's).
+	_, err = h.svc.DecideConnection(h.ctx, seat, e2.RequestID, false)
+	wantErr(t, err, service.ErrForbidden, "seat denies a re-enrollment")
+	// A request decided meanwhile is a conflict, and no seat decision is recorded for it.
+	_, err = h.svc.DecideConnection(h.ctx, seat, e.RequestID, true)
+	wantErr(t, err, service.ErrConflict, "decide an approved request")
 }
 
 // Seat list shows use and grants created; revoke stops the key at once, and revoke_grants revokes what it
@@ -304,5 +320,70 @@ func TestSeatListAndRevoke(t *testing.T) {
 	ss, _ = h.svc.ListSeats(h.ctx, h.owner)
 	if ss[0].RevokedAt.IsZero() || ss[0].RevokedBy != "user:1" {
 		t.Fatalf("listed seat not revoked: %+v", ss[0])
+	}
+}
+
+// Review blocker: a seat that admitted app:foo cannot later obtain a credential for it, so it can never
+// mint what the owner granted app:foo afterwards; and it cannot raise app:foo above its own limits.
+func TestSeatCannotReenrollAfterOwnerGrant(t *testing.T) {
+	h := newHarness(t)
+	h.designate("app:basalisk")
+	seat := seatCaller("app:basalisk")
+	if _, err := h.svc.Enroll(h.ctx, &seat, connectionEnroll("app:foo")); err != nil {
+		t.Fatal(err)
+	}
+	if r, err := h.svc.CreateRequest(h.ctx, h.owner, service.RequestInput{Principal: "app:foo", Audience: "tesseract",
+		Scopes: []string{"tesseract.admin"}}); err != nil || r.Status != "approved" {
+		t.Fatalf("owner grant: %+v %v", r, err)
+	}
+	_, err := h.svc.Enroll(h.ctx, &seat, service.EnrollInput{Sub: "app:foo", Kind: service.KindApp})
+	wantErr(t, err, service.ErrForbidden, "seat re-enrolls app:foo")
+	_, err = h.svc.CreateRequest(h.ctx, seat, service.RequestInput{Principal: "app:foo", Audience: "tesseract", Scopes: []string{"tesseract.admin"}})
+	wantErr(t, err, service.ErrForbidden, "seat grants an admin scope")
+}
+
+// Review should-fix: a seat cannot dress a person up as an app; a sub's prefix must agree with its kind.
+func TestSeatAppPrefixAndKindAgreement(t *testing.T) {
+	h := newHarness(t)
+	h.designate("app:basalisk")
+	seat := seatCaller("app:basalisk")
+	in := connectionEnroll("user:1")
+	_, err := h.svc.Enroll(h.ctx, &seat, in)
+	wantErr(t, err, service.ErrInvalid, "user:1 as an app")
+	_, err = h.svc.Enroll(h.ctx, nil, in)
+	wantErr(t, err, service.ErrInvalid, "user:1 as an app, anonymous")
+	_, err = h.svc.Enroll(h.ctx, &seat, connectionEnroll("svc:thing"))
+	wantErr(t, err, service.ErrForbidden, "seat enrolls a non-app: sub")
+	_, err = h.svc.Enroll(h.ctx, nil, service.EnrollInput{Sub: "agent:a", Kind: service.KindApp})
+	wantErr(t, err, service.ErrInvalid, "agent: as an app")
+}
+
+// Review blocker: revoke_grants undoes everything the seat created: the families it obtained are dead,
+// the principals it admitted disabled.
+func TestSeatRevokeKillsWhatItAdmitted(t *testing.T) {
+	h := newHarness(t)
+	k := h.designate("app:basalisk")
+	seat := seatCaller("app:basalisk")
+	e, err := h.svc.Enroll(h.ctx, &seat, connectionEnroll("app:x"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, col, err := h.svc.PollEnrollment(h.ctx, e.ID, e.PollToken)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wardenTok := h.refresh(col.RefreshToken, "warden")
+	res, err := h.svc.RevokeSeat(h.ctx, h.owner, k.Seat.ID, "test", true)
+	if err != nil || len(res.DisabledPrincipals) != 1 || res.DisabledPrincipals[0] != "app:x" {
+		t.Fatalf("revoke: %+v %v", res, err)
+	}
+	if _, err := h.svc.Refresh(h.ctx, wardenTok.RefreshToken, service.MintRequest{Audience: "warden"}); err == nil {
+		t.Fatal("a family obtained through the seat still mints")
+	}
+	if _, err := h.svc.VerifyOwn(wardenTok.AccessToken, "warden"); err == nil {
+		t.Fatal("a token for a principal the seat admitted still verifies")
+	}
+	if p, err := h.svc.GetPrincipal(h.ctx, "app:x"); err != nil || !p.Disabled {
+		t.Fatalf("admitted principal not disabled: %+v %v", p, err)
 	}
 }

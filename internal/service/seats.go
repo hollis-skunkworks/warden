@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/hollis-labs/libs/core/store"
@@ -92,38 +93,55 @@ func (s *Service) seatFor(ctx context.Context, c *Caller) (Seat, bool, error) {
 }
 
 // checkSeatEnroll refuses (403) what a seat may not do, so a seat's request is decided at once or not at
-// all, never queued to Gatecrasher behind the owner's back.
-func (s *Service) checkSeatEnroll(ctx context.Context, c Caller, f policy.Facts, existing Principal, exists bool) error {
+// all, never queued to Gatecrasher behind the owner's back. A seat admits NEW app principals only: never
+// one that exists (itself, one it admitted earlier, or anyone else), because a new family for an existing
+// principal mints every grant that principal holds, whoever granted it. A seat connects an existing app
+// with a grant on the app's own family instead (CreateRequest).
+func (s *Service) checkSeatEnroll(_ context.Context, c Caller, f policy.Facts, _ Principal, exists bool) error {
 	if why := policy.SeatRefusal(f); why != "" {
 		return wrap(ErrForbidden, "%s", why)
 	}
 	if c.OnBehalfOf == "" {
 		return wrap(ErrInvalid, "an authority seat names the signed-in person it acts for (Warden-On-Behalf-Of)")
 	}
-	if !exists {
-		return nil
-	}
-	if existing.Kind != KindApp || existing.Disabled {
-		return wrap(ErrForbidden, "an authority seat connects enabled app principals only")
-	}
-	if existing.Sub == c.Sub {
-		return nil // the seat connecting itself: a new parent family for its own principal
-	}
-	if _, held, err := s.liveSeat(ctx, s.st.Reader(), existing.Sub); err != nil || held {
-		if err != nil {
-			return err
-		}
-		return wrap(ErrForbidden, "%s is another authority seat", existing.Sub)
-	}
-	var n int
-	if err := s.st.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM requests WHERE action = 'enroll' AND principal = ? AND status = 'approved'
-		AND decided_by = ?`, existing.Sub, c.Sub).Scan(&n); err != nil {
-		return err
-	}
-	if n == 0 {
-		return wrap(ErrForbidden, "%s was not enrolled by this seat; the owner approves it", existing.Sub)
+	if exists {
+		return wrap(ErrForbidden, "%s already exists; an authority seat admits new principals only (connect it with a grant, or the owner approves)", f.Principal)
 	}
 	return nil
+}
+
+// seatOwns reports whether a seat may grant p connections on p's existing families: p is the seat's own
+// principal or one this seat admitted, an enabled app, and not another seat.
+func (s *Service) seatOwns(ctx context.Context, seat Seat, p Principal) (bool, error) {
+	if p.Kind != KindApp || p.Disabled || !strings.HasPrefix(p.Sub, "app:") {
+		return false, nil
+	}
+	if p.Sub == seat.Principal {
+		return true, nil
+	}
+	if _, held, err := s.liveSeat(ctx, s.st.Reader(), p.Sub); err != nil || held {
+		return false, err
+	}
+	admitted, err := s.seatAdmitted(ctx, s.st.Reader(), seat.ID)
+	return slices.Contains(admitted, p.Sub), err
+}
+
+// seatAdmitted are the principals a seat admitted (approved enrollments it decided).
+func (s *Service) seatAdmitted(ctx context.Context, q store.Querier, seatID string) ([]string, error) {
+	rows, err := q.QueryContext(ctx, `SELECT DISTINCT principal FROM requests WHERE action = 'enroll' AND status = 'approved' AND decided_by = ?`, seatID)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var out []string
+	for rows.Next() {
+		var sub string
+		if err := rows.Scan(&sub); err != nil {
+			return nil, err
+		}
+		out = append(out, sub)
+	}
+	return out, rows.Err()
 }
 
 // seatDecided records a seat decision: the seat's last use and an audit row naming who decided and for whom.
@@ -136,7 +154,7 @@ func (s *Service) seatDecided(ctx context.Context, seat Seat, c Caller, r Reques
 		if err != nil {
 			return err
 		}
-		return s.audit(ctx, tx, c.Sub, "seat.decide", r.Principal, map[string]any{"seat": seat.ID, "decided_by": c.Sub,
+		return s.audit(ctx, tx, c.Sub, "seat.decide", r.Principal, map[string]any{"seat": seat.ID, "decided_by": seat.ID,
 			"on_behalf_of": c.OnBehalfOf, "request": r.ID, "outcome": outcome, "audience": r.Audience, "scopes": r.Scopes, "grant": cur.GrantID})
 	})
 }
@@ -235,13 +253,13 @@ func (s *Service) ListSeats(ctx context.Context, c Caller) ([]Seat, error) {
 	return out, nil
 }
 
-// seatGrants are the grants a seat approved (live only, with liveOnly).
+// seatGrants are the grants a seat approved (approver is the seat id; live only, with liveOnly).
 func (s *Service) seatGrants(ctx context.Context, q store.Querier, st Seat, liveOnly bool) ([]Grant, error) {
 	query := `SELECT ` + grantCols + ` FROM grants WHERE approver = ?`
 	if liveOnly {
 		query += ` AND revoked_at IS NULL`
 	}
-	rows, err := q.QueryContext(ctx, query+` ORDER BY created_at`, st.Principal)
+	rows, err := q.QueryContext(ctx, query+` ORDER BY created_at`, st.ID)
 	if err != nil {
 		return nil, err
 	}
@@ -263,6 +281,8 @@ func (s *Service) seatGrants(ctx context.Context, q store.Querier, st Seat, live
 type RevokeSeatResult struct {
 	Seat          Seat     `json:"seat"`
 	RevokedGrants []string `json:"revoked_grants"`
+	// DisabledPrincipals are the principals the seat admitted, disabled with revoke_grants.
+	DisabledPrincipals []string `json:"disabled_principals"`
 }
 
 // RevokeSeat ends a seat at once: its warden.connect grant and its key's family are revoked, so every token
@@ -274,7 +294,7 @@ func (s *Service) RevokeSeat(ctx context.Context, c Caller, id, reason string, r
 	reason = cleanText(firstNonEmpty(reason, "seat revoked by "+c.Sub), 256)
 	var out RevokeSeatResult
 	err := s.st.WriteTx(ctx, func(ctx context.Context, tx store.Tx) error {
-		out = RevokeSeatResult{RevokedGrants: []string{}}
+		out = RevokeSeatResult{RevokedGrants: []string{}, DisabledPrincipals: []string{}}
 		st, err := scanSeat(tx.QueryRowContext(ctx, `SELECT `+seatCols+` FROM seats WHERE id = ?`, id))
 		if errors.Is(err, sql.ErrNoRows) {
 			return ErrNotFound
@@ -307,10 +327,25 @@ func (s *Service) RevokeSeat(ctx context.Context, c Caller, id, reason string, r
 				}
 				out.RevokedGrants = append(out.RevokedGrants, g.ID)
 			}
+			// Everything the seat admitted goes too: the principals (disabled, every credential family
+			// revoked, their sub denied), so no family obtained through the seat outlives it.
+			admitted, xerr := s.seatAdmitted(ctx, tx, st.ID)
+			if xerr != nil {
+				return xerr
+			}
+			for _, sub := range admitted {
+				if sub == st.Principal {
+					continue
+				}
+				if err = s.disableTx(ctx, tx, sub, reason, c.Sub, map[string]any{"seat": id}); err != nil {
+					return err
+				}
+				out.DisabledPrincipals = append(out.DisabledPrincipals, sub)
+			}
 		}
 		out.Seat = st
 		return s.audit(ctx, tx, c.Sub, "seat.revoke", st.Principal, map[string]any{"seat": id, "reason": reason, "revoke_grants": revokeGrants,
-			"revoked_grants": out.RevokedGrants})
+			"revoked_grants": out.RevokedGrants, "disabled_principals": out.DisabledPrincipals})
 	})
 	if err != nil {
 		return RevokeSeatResult{}, err
