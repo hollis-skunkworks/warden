@@ -65,7 +65,7 @@ func TestAdminRoutesNeedAdmin(t *testing.T) {
 			continue
 		}
 		admin := strings.Contains(rt.Pattern, "/audit") || strings.Contains(rt.Pattern, "/keys/") || strings.Contains(rt.Pattern, "/principals/") ||
-			strings.Contains(rt.Pattern, "/device/approve") || strings.Contains(rt.Pattern, "/dev/")
+			strings.Contains(rt.Pattern, "/device/approve") || strings.Contains(rt.Pattern, "/dev/") || strings.Contains(rt.Pattern, "/seats")
 		if admin != (rt.Scope == api.ScopeAdmin) {
 			t.Errorf("%s %s: scope %s", rt.Method, rt.Pattern, rt.Scope)
 		}

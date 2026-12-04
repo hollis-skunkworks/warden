@@ -29,6 +29,15 @@ type EnrollInput struct {
 	TTLSeconds int64             `json:"ttl_seconds,omitempty"`
 	Purpose    string            `json:"purpose,omitempty"`
 	Evidence   map[string]string `json:"evidence,omitempty"`
+	// Connection asks for the principal's grant on another service in the same step: the connection
+	// enrollment of the app-connections design. It is the same as setting Audience and Scopes.
+	Connection *ConnectionInput `json:"connection,omitempty"`
+}
+
+// ConnectionInput is the target service (its audience) and the scopes requested on it.
+type ConnectionInput struct {
+	Audience string   `json:"audience"`
+	Scopes   []string `json:"scopes"`
 }
 
 // Enrollment is the answer to an enrollment. PollToken is shown once; the enrolling process keeps it to
@@ -41,6 +50,13 @@ type Enrollment struct {
 	PollToken string    `json:"poll_token,omitempty"`
 	Interval  int       `json:"interval"`
 	ExpiresAt time.Time `json:"expires_at"`
+	// UserCode and VerificationURI are set for a pending connection enrollment: the owner opens the URI
+	// (Warden's connect page) and approves it there, or an authority seat approves it from its Pending list.
+	UserCode        string `json:"user_code,omitempty"`
+	VerificationURI string `json:"verification_uri,omitempty"`
+	// DecidedBy and OnBehalfOf are set when the enrollment was decided at once (owner-direct or by a seat).
+	DecidedBy  string `json:"decided_by,omitempty"`
+	OnBehalfOf string `json:"on_behalf_of,omitempty"`
 }
 
 // Enroll records an enrollment and its request. caller is nil for an unauthenticated enrollment; when set,
@@ -52,9 +68,25 @@ func (s *Service) Enroll(ctx context.Context, caller *Caller, in EnrollInput) (E
 	if !ValidKind(in.Kind) {
 		return Enrollment{}, wrap(ErrInvalid, "kind must be agent, session, machine, app or human")
 	}
+	if !kindMatchesSub(in.Sub, in.Kind) {
+		return Enrollment{}, wrap(ErrInvalid, "sub %s names another kind than %s", in.Sub, in.Kind)
+	}
 	if (in.Kind == KindSession) != (in.Parent != "") {
 		return Enrollment{}, wrap(ErrInvalid, "a session names its agent as parent, and only a session has a parent")
 	}
+	if in.Connection != nil {
+		if (in.Audience != "" && in.Audience != in.Connection.Audience) || (len(in.Scopes) > 0 && len(in.Connection.Scopes) > 0) {
+			return Enrollment{}, wrap(ErrInvalid, "give the connection either as connection{audience,scopes} or as audience and scopes, not both")
+		}
+		in.Audience, in.Scopes = in.Connection.Audience, in.Connection.Scopes
+		if in.Audience == "" {
+			return Enrollment{}, wrap(ErrInvalid, "connection.audience is required")
+		}
+	}
+	if in.Audience == "" && len(in.Scopes) > 0 {
+		return Enrollment{}, wrap(ErrInvalid, "scopes need an audience")
+	}
+	connection := in.Audience != "" && in.Kind != KindSession
 	var norm []string
 	if in.Audience != "" {
 		n, err := scopes.Normalize(in.Audience, in.Scopes)
@@ -72,7 +104,11 @@ func (s *Service) Enroll(ctx context.Context, caller *Caller, in EnrollInput) (E
 		return Enrollment{}, err
 	}
 	rd := s.st.Reader()
-	_, exists, err := s.principal(ctx, rd, in.Sub)
+	existing, exists, err := s.principal(ctx, rd, in.Sub)
+	if err != nil {
+		return Enrollment{}, err
+	}
+	seat, isSeat, err := s.seatFor(ctx, caller)
 	if err != nil {
 		return Enrollment{}, err
 	}
@@ -104,6 +140,16 @@ func (s *Service) Enroll(ctx context.Context, caller *Caller, in EnrollInput) (E
 		r.Requester = caller.Sub
 		r.Evidence["requester_kind"] = caller.Kind
 	}
+	if isSeat {
+		if err = s.checkSeatEnroll(ctx, *caller, f, existing, exists); err != nil {
+			return Enrollment{}, err
+		}
+		f.RequesterSeat = true
+		r.Evidence["seat"], r.Evidence["decided_by"], r.Evidence["on_behalf_of"] = seat.ID, seat.ID, caller.OnBehalfOf
+	}
+	if connection {
+		r.Evidence["connection"] = "true"
+	}
 	if in.Display != "" {
 		r.Evidence["display"] = cleanText(in.Display, 128)
 	}
@@ -125,9 +171,18 @@ func (s *Service) Enroll(ctx context.Context, caller *Caller, in EnrollInput) (E
 	if v.ApproverClass != "" && v.Tier == policy.Elevated {
 		r.Evidence["approver_class"] = v.ApproverClass
 	}
+	direct := v.Rule == "floor:owner-direct" || v.Rule == "floor:seat-direct"
+	code := ""
+	if connection && r.Status == string(approval.Pending) && v.Tier != policy.Ground && !direct {
+		code = userCode()
+		r.Evidence["user_code"] = code
+	}
 	s.seal(&r)
 	poll := pollPrefix + randomString(32)
 	e := Enrollment{ID: newID("enr"), RequestID: r.ID, Status: "pending", Tier: r.Tier, PollToken: poll, Interval: 5, ExpiresAt: r.ExpiresAt}
+	if code != "" {
+		e.UserCode, e.VerificationURI = code, connectURI(s.cfg.ConnectURI, code)
+	}
 	if r.Status == string(approval.Denied) {
 		e.Status, e.PollToken = "refused", ""
 	}
@@ -135,9 +190,9 @@ func (s *Service) Enroll(ctx context.Context, caller *Caller, in EnrollInput) (E
 		if err = s.insertRequest(ctx, tx, &r); err != nil {
 			return err
 		}
-		_, xerr := tx.ExecContext(ctx, `INSERT INTO enrollments (id, request_id, sub, kind, display, parent, poll_hash, status, created_at, expires_at)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, e.ID, r.ID, in.Sub, in.Kind, r.Evidence["display"], in.Parent, hashSecret(poll),
-			e.Status, ts(s.now()), ts(e.ExpiresAt))
+		_, xerr := tx.ExecContext(ctx, `INSERT INTO enrollments (id, request_id, sub, kind, display, parent, poll_hash, status, created_at, expires_at,
+			user_code) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, e.ID, r.ID, in.Sub, in.Kind, r.Evidence["display"], in.Parent, hashSecret(poll),
+			e.Status, ts(s.now()), ts(e.ExpiresAt), code)
 		return xerr
 	})
 	if err != nil {
@@ -145,13 +200,27 @@ func (s *Service) Enroll(ctx context.Context, caller *Caller, in EnrollInput) (E
 	}
 	if r.Status == string(approval.Pending) {
 		// Ground (an agent enrolling its own session) and owner-direct need no outside decision.
-		if v.Tier == policy.Ground || v.Rule == "floor:owner-direct" {
+		if v.Tier == policy.Ground || direct {
 			by := "policy:" + v.Rule
-			if caller != nil && v.Rule == "floor:owner-direct" {
+			if caller != nil && direct {
 				by = caller.Sub
+				if isSeat {
+					by = seat.ID
+				}
+				e.DecidedBy = by
 			}
-			if err := s.approve(ctx, r, by, "", nil); err != nil {
+			changed, err := s.approveOnce(ctx, r, by, "", nil, nil, isSeat)
+			if err != nil {
+				if isSeat && errors.Is(err, ErrForbidden) {
+					_ = s.finish(ctx, r.ID, string(approval.Denied), by, "")
+				}
 				return Enrollment{}, err
+			}
+			if v.Rule == "floor:seat-direct" && changed {
+				e.OnBehalfOf = caller.OnBehalfOf
+				if err := s.seatDecided(ctx, seat, *caller, r, "approved"); err != nil {
+					return Enrollment{}, err
+				}
 			}
 			if r.Evidence["delegated_by"] != "" {
 				if err := s.st.WriteTx(ctx, func(ctx context.Context, tx store.Tx) error {
@@ -207,6 +276,10 @@ type Collected struct {
 	RefreshToken     string    `json:"refresh_token"`
 	RefreshExpiresAt time.Time `json:"refresh_expires_at"`
 	Family           string    `json:"family"`
+	// GrantID, Audience and Scopes are the connection grant the enrollment asked for, when it asked for one.
+	GrantID  string   `json:"grant_id,omitempty"`
+	Audience string   `json:"audience,omitempty"`
+	Scopes   []string `json:"scopes,omitempty"`
 }
 
 // PollEnrollment returns the enrollment's status, and once it is approved, its first parent credential,
@@ -256,6 +329,9 @@ func (s *Service) PollEnrollment(ctx context.Context, id, pollToken string) (Enr
 			return ferr
 		}
 		out = &Collected{Sub: sub, Kind: kind, RefreshToken: secret, RefreshExpiresAt: idle, Family: fid}
+		if req, rerr := s.loadRequest(ctx, tx, reqID); rerr == nil && req.GrantID != "" {
+			out.GrantID, out.Audience, out.Scopes = req.GrantID, req.Audience, req.Scopes
+		}
 		return nil
 	})
 	if err != nil {
@@ -458,4 +534,30 @@ func (s *Service) DeviceToken(ctx context.Context, code string) (Token, error) {
 		return nil
 	})
 	return out, err
+}
+
+// connectURI is the connect page link for a user code.
+func connectURI(base, code string) string {
+	sep := "?"
+	if strings.Contains(base, "?") {
+		sep = "&"
+	}
+	return base + sep + "code=" + code
+}
+
+// kindMatchesSub refuses a sub whose prefix names another kind: app:x is an app, user:x and human:x
+// are people, agent:x an agent, and so on. A sub with another prefix (service:, mcp_server:) may be
+// any workload kind.
+func kindMatchesSub(sub, kind string) bool {
+	prefix, _, ok := strings.Cut(sub, ":")
+	if !ok {
+		return true
+	}
+	switch prefix {
+	case KindAgent, KindSession, KindMachine, KindApp:
+		return kind == prefix
+	case KindHuman, "user":
+		return kind == KindHuman
+	}
+	return true
 }

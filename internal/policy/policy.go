@@ -57,6 +57,41 @@ type Facts struct {
 	Renewal bool
 	// PrincipalExists is true when an enrollment names a principal Warden already knows.
 	PrincipalExists bool
+	// RequesterSeat is true when the requester is a live authority seat (a warden.connect holder) and the
+	// host has already checked the request against SeatRefusal.
+	RequesterSeat bool
+}
+
+// SeatScope is the scope an authority seat holds on Warden. It is narrower than warden.admin: it counts as
+// the owner's own decision only for what SeatRefusal allows.
+const SeatScope = "warden.connect"
+
+// SeatRefusal says why an authority seat may not decide f on the owner's behalf, or "" when it may. A seat
+// decides only enrollments and grants of app principals (kind app and sub app:<name>) whose scopes are not
+// admin or wildcard, do not touch Warden itself and do not cover user/* data; never a human principal.
+// The host adds what the facts cannot show: a seat admits new principals only, and grants only to itself
+// and the apps it admitted.
+func SeatRefusal(f Facts) string {
+	if f.Action != ActionEnroll && f.Action != ActionGrant {
+		return "an authority seat decides connection enrollments and grants only"
+	}
+	if f.Kind != "app" || !strings.HasPrefix(f.Principal, "app:") {
+		return "an authority seat connects app principals (app:<name>) only"
+	}
+	if f.Audience == "warden" {
+		return "an authority seat cannot grant authority over Warden"
+	}
+	for _, s := range f.Scopes {
+		verb := s[strings.Index(s, ".")+1:]
+		if verb == "admin" || strings.HasSuffix(verb, ".admin") || strings.HasPrefix(verb, "admin.") || strings.Contains(s, "*") {
+			return "an authority seat cannot grant an admin or wildcard scope"
+		}
+		if verb == "user" || strings.HasPrefix(verb, "user.") || strings.Contains(verb, "user/") || strings.HasSuffix(verb, ".user") ||
+			strings.HasPrefix(s, "warden.") {
+			return "an authority seat cannot grant user/* data or Warden scopes"
+		}
+	}
+	return ""
 }
 
 // Self reports whether the requester asks for itself (or for its own session).
@@ -330,6 +365,11 @@ func floor(f Facts) (Verdict, bool) {
 	}
 	if f.Kind == "human" {
 		return crit("human", "credentials for a human principal")
+	}
+	// An authority seat acting for the signed-in owner, inside SeatRefusal's limits: the owner's decision,
+	// made through the seat. It sits below the admin, user-data, Warden and human floors on purpose.
+	if f.RequesterSeat && SeatRefusal(f) == "" {
+		return Verdict{Tier: Critical, Rule: "floor:seat-direct", Reason: "decided by an authority seat for the owner"}, true
 	}
 	switch f.Action {
 	case ActionDevice:

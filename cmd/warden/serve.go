@@ -138,7 +138,7 @@ func serve(ctx context.Context, app *module.App, ready func(net.Addr)) error {
 		slog.Warn("warden: approvals.mode is fake: elevated and critical requests are decided through the owner-only dev routes, not Gatecrasher")
 	}
 	svc, err := service.New(ctx, service.Options{Store: st, Keys: issuerKeys, Rules: rules, Approver: approver, DecisionKeys: decisionKeys,
-		Deny: denyList, Config: service.Config{Issuer: cfg.Issuer, VerificationURI: cfg.VerificationURI, GatecrasherIssuer: cfg.Approvals.Issuer, ApprovalOwner: cfg.Approvals.Owner}})
+		Deny: denyList, Config: service.Config{Issuer: cfg.Issuer, VerificationURI: cfg.VerificationURI, ConnectURI: cfg.PublicURL + "/connect", GatecrasherIssuer: cfg.Approvals.Issuer, ApprovalOwner: cfg.Approvals.Owner}})
 	if err != nil {
 		return err
 	}

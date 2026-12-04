@@ -11,6 +11,25 @@ refuses a tag whose CHANGELOG has no heading for it.
 
 ### Added
 
+- Connection enrollments (CW-20261120-0182): `POST /v1/enroll` and `/api/v1/enroll` take
+  `connection: {audience, scopes}`; a pending one answers with `user_code` and `verification_uri`
+  (`/connect?code=...`). The poll that delivers the parent also names the connection `grant_id`. The connect
+  page (`GET /connect`) lets the signed-in owner approve or deny; `GET /api/v1/connections/pending` and
+  `POST /api/v1/connections/{id}/approve|deny`, and `warden connect pending|approve|deny`. The default
+  `verification_uri` is now the connect page.
+- Authority seats (CW-20261120-0183): scope `warden.connect`, `POST|GET /api/v1/seats`,
+  `POST /api/v1/seats/{id}/revoke` (`revoke_grants`), `warden seat add|list|revoke`. A seat decides at once
+  (`floor:seat-direct`) only app enrollments and connection grants outside admin, wildcard, `warden.*` and
+  user data; it is refused (403) for the rest. A seat admits new `app:` principals only (never a family for
+  an existing principal) and connects itself and the apps it admitted with grants on their existing
+  families (`POST /api/v1/requests`). Seat decisions record `decided_by` (the seat id) and `on_behalf_of`
+  (`Warden-On-Behalf-Of`) on the request, the grant and the audit log (`seat.decide`, written only when the
+  decision changed the request). A seat may revoke the grants it approved; `revoke_grants` also disables
+  the principals it admitted. Seats decide (approve or deny) only what they could approve.
+- Enrollment refuses a sub whose prefix names another kind (`app:` must be kind app, `user:`/`human:` kind
+  human, and so on).
+- Migration 00002: `seats` table and `enrollments.user_code` (unique when set).
+
 - Delegated enrollment: a `delegates` block in the rules file lets one configured requester (the
   Registry's principal) enroll principals matching its sub patterns and kinds at ground tier when the first
   grant stays inside its base scope set per audience. Floors still apply; requests carry

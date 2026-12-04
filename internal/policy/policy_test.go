@@ -82,3 +82,32 @@ func TestParseRefusesBadRules(t *testing.T) {
 		}
 	}
 }
+
+// An authority seat's request is the owner's decision only inside SeatRefusal's limits; the admin,
+// user-data, Warden and human floors stay above it.
+func TestSeatDirectFloor(t *testing.T) {
+	r, err := policy.Default()
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := policy.Facts{Action: policy.ActionEnroll, Principal: "app:x", Kind: "app", Requester: "app:seat", RequesterKind: "app", RequesterSeat: true,
+		Audience: "tesseract", Scopes: []string{"tesseract.read"}}
+	if v := r.Classify(base); v.Rule != "floor:seat-direct" {
+		t.Fatalf("eligible: %+v", v)
+	}
+	for name, mod := range map[string]func(*policy.Facts){
+		"agent":     func(f *policy.Facts) { f.Kind = "agent" },
+		"admin":     func(f *policy.Facts) { f.Scopes = []string{"tesseract.admin"} },
+		"user data": func(f *policy.Facts) { f.Scopes = []string{"tesseract.user"} },
+		"warden":    func(f *policy.Facts) { f.Audience, f.Scopes = "warden", []string{"warden.connect"} },
+		"device":    func(f *policy.Facts) { f.Action = policy.ActionDevice },
+		"user sub":  func(f *policy.Facts) { f.Principal = "user:1" },
+		"not seat":  func(f *policy.Facts) { f.RequesterSeat = false },
+	} {
+		f := base
+		mod(&f)
+		if v := r.Classify(f); v.Rule == "floor:seat-direct" {
+			t.Errorf("%s: classified seat-direct", name)
+		}
+	}
+}

@@ -6,7 +6,7 @@
 //	  public_url: http://127.0.0.1:18212   # how clients reach Warden (discovery metadata)
 //	  issuer: ""                   # iss of every token; default public_url
 //	  policy_file: ""              # rules file; default the embedded starter rules
-//	  verification_uri: ""         # where a person approves a device code; default <public_url>/v1/device
+//	  verification_uri: ""         # where a person approves a device code; default <public_url>/connect (the connect page)
 //	  approvals:
 //	    mode: fake                 # fake (in-process, dev only), gatecrasher, or off (elevated/critical stay pending)
 //	    url: ""                    # Gatecrasher base URL (mode gatecrasher)
@@ -111,7 +111,7 @@ func Parse(raw any) (Settings, error) {
 		s.Issuer = s.PublicURL
 	}
 	if s.VerificationURI == "" {
-		s.VerificationURI = s.PublicURL + "/v1/device"
+		s.VerificationURI = s.PublicURL + "/connect"
 	}
 	switch s.Approvals.Mode {
 	case ApprovalsFake, ApprovalsOff:

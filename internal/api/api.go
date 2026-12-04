@@ -2,7 +2,7 @@
 //
 //   - Protocol endpoints, open (no guard) because they authenticate themselves or are public discovery:
 //     /.well-known/jwks.json, /.well-known/oauth-authorization-server, /v1/denylist, /v1/token,
-//     /v1/enroll, /v1/enroll/{id}/poll, /v1/device/code, /v1/device.
+//     /v1/enroll, /v1/enroll/{id}/poll, /v1/device/code, /v1/device, and the connect page (/connect, /connect.js).
 //   - The management API under /api/v1/, behind the Substrate guard, one scope per route (Routes()).
 //
 // Handlers decode, call the service layer and encode. They hold no SQL (docs/transport-boundary.md).
@@ -27,7 +27,13 @@ const (
 	ScopeRead    = "warden.read"
 	ScopeRequest = "warden.request"
 	ScopeAdmin   = "warden.admin"
+	// ScopeConnect is an authority seat's scope. Routes a seat uses stay on warden.read or warden.request
+	// (so the owner's API keys reach them too); the service checks the seat.
+	ScopeConnect = "warden.connect"
 )
+
+// OnBehalfOfHeader is how an authority seat names the signed-in person it acts for.
+const OnBehalfOfHeader = "Warden-On-Behalf-Of"
 
 // Route is one guarded API route and the scope it needs. Every guarded route is listed here, so the scope
 // table and the mux cannot disagree (TestEveryRouteHasAScope).
@@ -47,6 +53,14 @@ func Routes(dev bool) []Route {
 		{http.MethodGet, "/api/v1/families", ScopeRead},
 		{http.MethodPost, "/api/v1/families/{id}/revoke", ScopeRequest},
 		{http.MethodPost, "/api/v1/enroll", ScopeRequest},
+		// Connections: the owner or an authority seat (the service checks which).
+		{http.MethodGet, "/api/v1/connections/pending", ScopeRead},
+		{http.MethodPost, "/api/v1/connections/{id}/approve", ScopeRequest},
+		{http.MethodPost, "/api/v1/connections/{id}/deny", ScopeRequest},
+		// Authority seats: owner only.
+		{http.MethodPost, "/api/v1/seats", ScopeAdmin},
+		{http.MethodGet, "/api/v1/seats", ScopeAdmin},
+		{http.MethodPost, "/api/v1/seats/{id}/revoke", ScopeAdmin},
 		{http.MethodPost, "/api/v1/device/approve", ScopeAdmin},
 		// The owner, or a delegate for principals it enrolled (the service checks which).
 		{http.MethodPost, "/api/v1/principals/disable", ScopeRequest},
@@ -100,6 +114,12 @@ func (h *Handler) Mux() *http.ServeMux {
 	mux.HandleFunc("GET /api/v1/families", h.listFamilies)
 	mux.HandleFunc("POST /api/v1/families/{id}/revoke", h.revokeFamily)
 	mux.HandleFunc("POST /api/v1/enroll", h.enrollAuthed)
+	mux.HandleFunc("GET /api/v1/connections/pending", h.pendingConnections)
+	mux.HandleFunc("POST /api/v1/connections/{id}/approve", h.decideConnection(true))
+	mux.HandleFunc("POST /api/v1/connections/{id}/deny", h.decideConnection(false))
+	mux.HandleFunc("POST /api/v1/seats", h.designateSeat)
+	mux.HandleFunc("GET /api/v1/seats", h.listSeats)
+	mux.HandleFunc("POST /api/v1/seats/{id}/revoke", h.revokeSeat)
 	mux.HandleFunc("POST /api/v1/device/approve", h.approveDevice)
 	mux.HandleFunc("POST /api/v1/principals/disable", h.disable)
 	mux.HandleFunc("GET /api/v1/audit", h.audit)
@@ -120,8 +140,15 @@ func caller(w http.ResponseWriter, r *http.Request) (service.Caller, bool) {
 	c, ok := service.CallerFrom(p)
 	if !ok {
 		apierr.Write(w, http.StatusUnauthorized, "unauthorized", "Sign in required", nil)
+		return c, false
 	}
-	return c, ok
+	obo := strings.TrimSpace(r.Header.Get(OnBehalfOfHeader))
+	if len(obo) > 128 || strings.ContainsFunc(obo, func(r rune) bool { return r < 0x20 || r == 0x7f }) {
+		apierr.Write(w, http.StatusBadRequest, "invalid_request", OnBehalfOfHeader+" must be at most 128 printable characters", nil)
+		return c, false
+	}
+	c.OnBehalfOf = obo
+	return c, true
 }
 
 // fail maps a service error to a status. Messages are the service's (they hold no secret).
@@ -412,4 +439,85 @@ func bearer(r *http.Request) (string, bool) {
 	v := r.Header.Get("Authorization")
 	tok, ok := strings.CutPrefix(v, "Bearer ")
 	return strings.TrimSpace(tok), ok && strings.TrimSpace(tok) != ""
+}
+
+func (h *Handler) pendingConnections(w http.ResponseWriter, r *http.Request) {
+	c, ok := caller(w, r)
+	if !ok {
+		return
+	}
+	ps, err := h.svc.PendingConnections(r.Context(), c, r.URL.Query().Get("code"))
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"pending": ps})
+}
+
+func (h *Handler) decideConnection(allow bool) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		c, ok := caller(w, r)
+		if !ok {
+			return
+		}
+		req, err := h.svc.DecideConnection(r.Context(), c, r.PathValue("id"), allow)
+		if err != nil {
+			fail(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, req)
+	}
+}
+
+func (h *Handler) designateSeat(w http.ResponseWriter, r *http.Request) {
+	c, ok := caller(w, r)
+	if !ok {
+		return
+	}
+	var in service.SeatInput
+	if !decode(w, r, &in) {
+		return
+	}
+	k, err := h.svc.DesignateSeat(r.Context(), c, in)
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, k)
+}
+
+func (h *Handler) listSeats(w http.ResponseWriter, r *http.Request) {
+	c, ok := caller(w, r)
+	if !ok {
+		return
+	}
+	ss, err := h.svc.ListSeats(r.Context(), c)
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"seats": ss})
+}
+
+func (h *Handler) revokeSeat(w http.ResponseWriter, r *http.Request) {
+	c, ok := caller(w, r)
+	if !ok {
+		return
+	}
+	var in struct {
+		Reason       string `json:"reason,omitempty"`
+		RevokeGrants bool   `json:"revoke_grants,omitempty"`
+	}
+	if r.ContentLength != 0 && !decode(w, r, &in) {
+		return
+	}
+	if r.URL.Query().Get("revoke_grants") == "true" {
+		in.RevokeGrants = true
+	}
+	res, err := h.svc.RevokeSeat(r.Context(), c, r.PathValue("id"), in.Reason, in.RevokeGrants)
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
 }

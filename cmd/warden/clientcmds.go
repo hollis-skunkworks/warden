@@ -74,7 +74,7 @@ func printJSON(cmd *cobra.Command, v any) error {
 }
 
 func clientCommands() []*cobra.Command {
-	return []*cobra.Command{requestCmd(), grantsCmd(), tokenCmd(), enrollCmd(), deviceCmd(), devCmd(), whoamiCmd()}
+	return []*cobra.Command{requestCmd(), grantsCmd(), tokenCmd(), enrollCmd(), deviceCmd(), devCmd(), whoamiCmd(), seatCmd(), connectCmd()}
 }
 
 func requestCmd() *cobra.Command {
@@ -280,6 +280,9 @@ func enrollCmd() *cobra.Command {
 		}
 		poll, id := e.PollToken, e.ID
 		fmt.Fprintf(cmd.ErrOrStderr(), "enrollment %s: %s (tier %s, request %s)\n", id, e.Status, e.Tier, e.RequestID)
+		if e.UserCode != "" {
+			fmt.Fprintf(cmd.ErrOrStderr(), "approve it at %s (code %s)\n", e.VerificationURI, e.UserCode)
+		}
 		pc := &client.Client{BaseURL: c.url}
 		for deadline := time.Now().Add(wait); ; {
 			e, err = pc.PollEnrollment(cmd.Context(), id, poll)
