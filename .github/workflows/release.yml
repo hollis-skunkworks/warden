@@ -6,7 +6,7 @@ permissions:
   contents: read
 jobs:
   gate:
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, build]
     outputs:
       version: ${{ steps.tag.outputs.version }}
     steps:
@@ -35,7 +35,7 @@ jobs:
           PYTAG
   build:
     needs: gate
-    uses: hollis-labs/substrate/.github/workflows/go-app-build.yml@5f5d31dc10a9788ce322ef097f7b11c2f796ff03
+    uses: hollis-labs/substrate/.github/workflows/go-app-build.yml@19a90fcccc4a5a0add9458e86e0841806b389e3d
     with:
       version: ${{ needs.gate.outputs.version }}
       working_directory: .
@@ -46,7 +46,7 @@ jobs:
       extra_files: deploy.yaml project.yaml warden.cerberus.yaml
   publish:
     needs: [gate, build]
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, build]
     permissions: { contents: write, actions: read }
     env:
       GH_TOKEN: ${{ github.token }}
