@@ -10,7 +10,7 @@ concurrency:
   cancel-in-progress: true
 jobs:
   test:
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, build]
     defaults:
       run:
         working-directory: .
@@ -47,21 +47,23 @@ jobs:
   postgres:
     # The service layer's suite again on Postgres (the BOM's ci.postgres_image); the store and its tests are
     # dialect-neutral, and the two migration directories must stay in parity.
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, build]
     services:
       postgres:
         image: postgres:17
         env:
           POSTGRES_HOST_AUTH_METHOD: trust
           POSTGRES_DB: warden_test
-        ports: ["5432:5432"]
+        ports: ["5432"] # random host port: several jobs share each self-hosted builder
         options: >-
           --health-cmd "pg_isready -U postgres" --health-interval 2s --health-timeout 5s --health-retries 30
     env:
-      GOSTORE_TEST_PG_DSN: postgres://postgres@127.0.0.1:5432/warden_test?sslmode=disable
       GOSTORE_REQUIRE_PG: "1"
       WARDEN_TEST_DIALECT: postgres
     steps:
+      - name: Postgres service port (random host port on shared builders)
+        run: |
+          echo "GOSTORE_TEST_PG_DSN=postgres://postgres@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/warden_test?sslmode=disable" >> "$GITHUB_ENV"
       - uses: actions/checkout@v5
       - uses: actions/setup-go@v6
         with:
