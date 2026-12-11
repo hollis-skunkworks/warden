@@ -1,8 +1,9 @@
 module github.com/hollis-labs/warden
 
-go 1.26.11
+go 1.26.12
 
 require (
+	github.com/cyberphone/json-canonicalization v0.0.0-20261011152517-32a48195b9b2
 	github.com/google/uuid v1.6.0
 	github.com/hollis-labs/libs/core/store v0.1.0
 	github.com/hollis-labs/libs/mcp/plugin-mcp v0.6.0
@@ -16,7 +17,6 @@ require (
 )
 
 require (
-	github.com/cyberphone/json-canonicalization v0.0.0-20261011152517-32a48195b9b2 // indirect
 	github.com/danieljoos/wincred v1.2.3 // indirect
 	github.com/dustin/go-humanize v1.1.0 // indirect
 	github.com/godbus/dbus/v5 v5.2.2 // indirect
