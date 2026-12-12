@@ -66,6 +66,15 @@ func Routes(dev bool) []Route {
 		{http.MethodPost, "/api/v1/principals/disable", ScopeRequest},
 		{http.MethodGet, "/api/v1/audit", ScopeAdmin},
 		{http.MethodPost, "/api/v1/keys/rotate", ScopeAdmin},
+		// The vault. Reading is every principal's base scope; the service checks the allow list, so a
+		// principal opens only what the owner allowed it. Writes and the allow list are the owner's.
+		{http.MethodGet, "/api/v1/vault/secrets", ScopeRead},
+		{http.MethodPost, "/api/v1/vault/fetch", ScopeRead},
+		{http.MethodPost, "/api/v1/vault/secrets", ScopeAdmin},
+		{http.MethodPost, "/api/v1/vault/secrets/delete", ScopeAdmin},
+		{http.MethodGet, "/api/v1/vault/readers", ScopeAdmin},
+		{http.MethodPost, "/api/v1/vault/readers", ScopeAdmin},
+		{http.MethodPost, "/api/v1/vault/readers/delete", ScopeAdmin},
 	}
 	if dev {
 		r = append(r,
@@ -124,6 +133,13 @@ func (h *Handler) Mux() *http.ServeMux {
 	mux.HandleFunc("POST /api/v1/principals/disable", h.disable)
 	mux.HandleFunc("GET /api/v1/audit", h.audit)
 	mux.HandleFunc("POST /api/v1/keys/rotate", h.rotate)
+	mux.HandleFunc("GET /api/v1/vault/secrets", h.listSecrets)
+	mux.HandleFunc("POST /api/v1/vault/fetch", h.fetchSecrets)
+	mux.HandleFunc("POST /api/v1/vault/secrets", h.putSecret)
+	mux.HandleFunc("POST /api/v1/vault/secrets/delete", h.deleteSecret)
+	mux.HandleFunc("GET /api/v1/vault/readers", h.listReaders)
+	mux.HandleFunc("POST /api/v1/vault/readers", h.allowReader)
+	mux.HandleFunc("POST /api/v1/vault/readers/delete", h.disallowReader)
 	if h.fake != nil {
 		mux.HandleFunc("GET /api/v1/dev/approvals", h.devList)
 		mux.HandleFunc("POST /api/v1/dev/approvals/{id}/decide", h.devDecide)

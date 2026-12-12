@@ -22,8 +22,8 @@ It is not: an approval UI (Gatecrasher owns approvals), a place people sign in, 
   `default-rules.yaml`.
 - `internal/approval/`: the Gatecrasher contract, the signed-decision verifier, the HTTP client and the
   fake.
-- `internal/vault/`: milestone-2 skeleton. It defines `warden://` refs, envelope encryption and the
-  Backend interface.
+- `internal/vault/`: `warden://` refs and envelope encryption (KEK files, seal, open, rewrap). The vault's
+  storage, allow list and audit are `internal/service/vault.go`; the CLI is `cmd/warden/secretcmds.go`.
 - `internal/api/`: `api.go` holds the guarded `/api/v1` routes and their scopes. `protocol.go` holds the
   open protocol endpoints.
 - `client/`: the public Go client and the rotation-aware Minter that apps plug into libs auth's

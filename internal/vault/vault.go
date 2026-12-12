@@ -1,7 +1,8 @@
-// Package vault is the skeleton of Warden's secret store (milestone 2 fills it in). It fixes the shapes now:
-// warden:// references, envelope encryption (a fresh data key per secret, wrapped by a key-encryption key),
-// the storage Backend that a Postgres table or OpenBao can implement, leases, and the write-only intake a
-// request_secret card posts to.
+// Package vault holds the shapes of Warden's secret store: warden:// references, envelope encryption (a fresh
+// data key per secret, wrapped by a key-encryption key), the storage Backend that another store (OpenBao)
+// could implement, leases, and the write-only intake a request_secret card posts to. The durable store,
+// its allow list and its audit live in the service layer (internal/service/vault.go), the only code that
+// runs SQL; leases and intakes are not built yet.
 //
 // What a caller ever holds is a Ref, a Lease or a short-lived token: never the KEK, never a DEK, and never
 // a value it did not ask to receive under a grant.
@@ -120,8 +121,8 @@ type Intake struct {
 	ExpiresAt time.Time
 }
 
-// Store is the vault service a milestone-2 Warden exposes. Milestone 1 ships the Sealer and a memory
-// Backend; the methods below are the interface the API and the warden:// secrets backend will call.
+// Store is the lease and intake interface a later milestone exposes (not built: milestone 2 delivers raw
+// values at process start through the service layer's FetchSecrets).
 type Store interface {
 	Put(ctx context.Context, owner string, ref Ref, kind Kind, delivery []Delivery, value []byte) (Metadata, error)
 	Lease(ctx context.Context, holder, grant string, ref Ref, d Delivery, ttl time.Duration) (Lease, []byte, error)

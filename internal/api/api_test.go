@@ -64,6 +64,14 @@ func TestAdminRoutesNeedAdmin(t *testing.T) {
 			}
 			continue
 		}
+		if strings.Contains(rt.Pattern, "/vault/") {
+			// Reads are service-checked against the allow list; writes and the allow list are the owner's.
+			read := rt.Pattern == "/api/v1/vault/fetch" || (rt.Pattern == "/api/v1/vault/secrets" && rt.Method == http.MethodGet)
+			if read != (rt.Scope == api.ScopeRead) || !read && rt.Scope != api.ScopeAdmin {
+				t.Errorf("%s %s: scope %s", rt.Method, rt.Pattern, rt.Scope)
+			}
+			continue
+		}
 		admin := strings.Contains(rt.Pattern, "/audit") || strings.Contains(rt.Pattern, "/keys/") || strings.Contains(rt.Pattern, "/principals/") ||
 			strings.Contains(rt.Pattern, "/device/approve") || strings.Contains(rt.Pattern, "/dev/") || strings.Contains(rt.Pattern, "/seats")
 		if admin != (rt.Scope == api.ScopeAdmin) {

@@ -27,6 +27,7 @@ import (
 	"github.com/hollis-labs/warden/internal/approval"
 	"github.com/hollis-labs/warden/internal/issuer"
 	"github.com/hollis-labs/warden/internal/policy"
+	"github.com/hollis-labs/warden/internal/vault"
 )
 
 // Kinds of principal.
@@ -126,6 +127,8 @@ type Service struct {
 	decide   approval.Verifier
 	cfg      Config
 	now      func() time.Time
+	// sealer seals and opens vault values; nil when no key-encryption key is configured (vault off).
+	sealer *vault.Sealer
 
 	// Deny is the in-process deny-list mirror, kept current after every revocation (the auth module's
 	// verifier and Warden's own exchange read it).
@@ -149,6 +152,9 @@ type Options struct {
 	// Deny is the deny-list the service keeps current; pass the one the auth module's verifier reads
 	// (auth.UseDenyList). Nil makes a private one.
 	Deny *libauth.DenyList
+	// Vault holds the vault's key-encryption keys. Nil leaves the vault off: its routes answer
+	// unavailable, and everything else works.
+	Vault *vault.Sealer
 }
 
 // New builds the service and loads the deny-list.
@@ -162,7 +168,7 @@ func New(ctx context.Context, o Options) (*Service, error) {
 		now = time.Now
 	}
 	s := &Service{st: o.Store, keys: o.Keys, rules: o.Rules, approver: o.Approver, cfg: o.Config, now: now,
-		decide: approval.Verifier{Keys: o.DecisionKeys, Now: now}, Deny: o.Deny}
+		decide: approval.Verifier{Keys: o.DecisionKeys, Now: now}, Deny: o.Deny, sealer: o.Vault}
 	if s.Deny == nil {
 		s.Deny = libauth.NewDenyList()
 	}

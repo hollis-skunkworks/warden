@@ -12,9 +12,10 @@ the one issuer of their tokens. It does four things:
   a tier. Ground tier is granted at once. Elevated and critical requests go to
   [Gatecrasher](https://github.com/hollis-labs/gatecrasher), and Warden acts only on a decision
   Gatecrasher signed. Every grant is a durable, audited record.
-- **Will store secrets (milestone 2).** A vault with envelope encryption. Callers will hold `warden://`
-  references and short-lived tokens instead of real secrets. Milestone 1 ships the storage interface and
-  the encryption, not the service.
+- **Stores secrets (milestone 2).** A vault with envelope encryption under a key file kept outside the
+  database. The owner puts and rotates `warden://` references; a service fetches the ones it was allowed
+  at start with its own parent credential (`warden secret exec`). Every read is audited. See
+  `docs/runbook.md` (Vault).
 
 Status: experimental, milestone 1 (the core). Deployed for the owner's fleet; see `docs/runbook.md`.
 
