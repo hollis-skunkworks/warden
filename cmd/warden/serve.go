@@ -181,7 +181,8 @@ func serve(ctx context.Context, app *module.App, ready func(net.Addr)) error {
 		slog.Info("warden: vault on", "kek", sealer.Active.ID(), "old_keks", len(sealer.Old))
 	}
 	svc, err := service.New(ctx, service.Options{Store: st, Keys: issuerKeys, Rules: rules, Approver: approver, DecisionKeys: decisionKeys,
-		Deny: denyList, Vault: sealer, Config: service.Config{Issuer: cfg.Issuer, VerificationURI: cfg.VerificationURI, ConnectURI: cfg.PublicURL + "/connect", GatecrasherIssuer: cfg.Approvals.Issuer, ApprovalOwner: cfg.Approvals.Owner}})
+		Deny: denyList, Vault: sealer, Config: service.Config{Issuer: cfg.Issuer, VerificationURI: cfg.VerificationURI, ConnectURI: cfg.PublicURL + "/connect", GatecrasherIssuer: cfg.Approvals.Issuer, ApprovalOwner: cfg.Approvals.Owner,
+			MintRetryWindow: cfg.MintRetryWindow}})
 	if err != nil {
 		return err
 	}

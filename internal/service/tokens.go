@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"crypto/subtle"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -45,6 +46,9 @@ type MintRequest struct {
 	Audience string
 	Scopes   []string // empty: every scope of the chosen grant
 	TTL      time.Duration
+	// MintID is the client's idempotency key for one rotation attempt (refresh only; see Refresh). Optional:
+	// without it a refresh behaves exactly as before mint ids.
+	MintID string
 }
 
 type family struct {
@@ -86,83 +90,137 @@ func (s *Service) newFamily(ctx context.Context, tx store.Tx, principal, origin 
 		fid, principal, origin, actorJSON, ts(now), ts(now.Add(s.cfg.FamilyLifetime))); err != nil {
 		return "", "", time.Time{}, err
 	}
-	secret, idle, err := s.newParent(ctx, tx, fid)
+	_, secret, idle, err := s.newParent(ctx, tx, fid)
 	if err != nil {
 		return "", "", time.Time{}, err
 	}
 	return fid, secret, idle, s.audit(ctx, tx, principal, "family.create", principal, map[string]any{"family": fid, "origin": origin})
 }
 
-func (s *Service) newParent(ctx context.Context, tx store.Tx, fid string) (string, time.Time, error) {
+// newParent adds an active parent to family fid and returns its row id, its secret and when it goes idle.
+func (s *Service) newParent(ctx context.Context, tx store.Tx, fid string) (string, string, time.Time, error) {
 	now := s.now()
+	id := newID("par")
 	secret := parentPrefix + randomString(32)
 	idle := now.Add(s.cfg.ParentIdle)
 	_, err := tx.ExecContext(ctx, `INSERT INTO parents (id, family, hash, status, created_at, idle_expires_at) VALUES (?, ?, ?, 'active', ?, ?)`,
-		newID("par"), fid, hashSecret(secret), ts(now), ts(idle))
-	return secret, idle, err
+		id, fid, hashSecret(secret), ts(now), ts(idle))
+	return id, secret, idle, err
+}
+
+// Revoke reasons recorded on a family revoked for reuse. None carries a credential or a mint id.
+const (
+	reasonReuse           = "reuse detected"
+	reasonReuseUsed       = "reuse detected: mint retry after the successor was used"
+	reasonReuseWindow     = "reuse detected: mint retry after the retry window"
+	reasonReuseSuperseded = "reuse detected: a superseded successor was presented"
+)
+
+// spentParent is a parent row as Refresh reads it.
+type spentParent struct {
+	id, family, status, idle, mintHash, successor, mintedJTI string
+	usedAt                                                   time.Time
 }
 
 // Refresh redeems a parent credential: it rotates the parent (the old one stops working) and mints an access
 // token for one audience inside a live grant. A parent that was already rotated is a replay: the whole
 // family is revoked and every token it minted is denied.
+//
+// One exception makes an unknown outcome recoverable. A client may send a random mint_id with each rotation
+// attempt (mr.MintID) and keep it beside the parent until the outcome is certain; Warden stores its hash with
+// the rotation. Presenting the same spent parent again with the same mint_id, within MintRetryWindow of the
+// rotation, while the successor that rotation issued has never been used, is the client retrying a rotation
+// whose answer it lost: Warden mints again, issues a fresh successor, makes the unused one spent (presenting
+// it later is reuse) and denies the access token the lost answer carried. Everything else about a rotated
+// parent (no mint_id, another mint_id, a used successor, past the window) is reuse, as before.
 func (s *Service) Refresh(ctx context.Context, secret string, mr MintRequest) (Token, error) {
 	if !strings.HasPrefix(secret, parentPrefix) {
 		return Token{}, wrap(ErrInvalidGrant, "not a parent credential")
 	}
+	if mr.MintID != "" && !ValidMintID(mr.MintID) {
+		// Refused before anything is read or written: the parent is not spent.
+		return Token{}, wrap(ErrInvalid, "mint_id must be 22 to 128 characters of A-Z, a-z, 0-9, - and _")
+	}
 	var out Token
-	var reused string
+	var reused, retried string
 	err := s.st.WriteTx(ctx, func(ctx context.Context, tx store.Tx) error {
-		out, reused = Token{}, ""
-		var pid, fid, status, idle string
-		err := tx.QueryRowContext(ctx, `SELECT id, family, status, idle_expires_at FROM parents WHERE hash = ?`, hashSecret(secret)).
-			Scan(&pid, &fid, &status, &idle)
+		out, reused, retried = Token{}, "", ""
+		var sp spentParent
+		var used sql.NullString
+		err := tx.QueryRowContext(ctx, `SELECT id, family, status, idle_expires_at, used_at, mint_hash, successor, minted_jti FROM parents WHERE hash = ?`,
+			hashSecret(secret)).Scan(&sp.id, &sp.family, &sp.status, &sp.idle, &used, &sp.mintHash, &sp.successor, &sp.mintedJTI)
 		if errors.Is(err, sql.ErrNoRows) {
 			return wrap(ErrInvalidGrant, "unknown parent credential")
 		}
 		if err != nil {
 			return err
 		}
+		sp.usedAt = nullTS(used)
+		fid := sp.family
 		fam, err := s.loadFamily(ctx, tx, fid)
 		if err != nil {
 			return err
 		}
 		now := s.now()
-		switch {
-		case !fam.RevokedAt.IsZero():
-			return wrap(ErrInvalidGrant, "credential family revoked")
-		case status == "rotated":
-			if err = s.revokeFamilyTx(ctx, tx, fid, "reuse detected", "warden"); err != nil {
-				return err
+		reuse := func(reason string) error {
+			if rerr := s.revokeFamilyTx(ctx, tx, fid, reason, "warden"); rerr != nil {
+				return rerr
 			}
 			reused = fid
 			return nil // commit the revocation
-		case status != "active":
+		}
+		switch {
+		case !fam.RevokedAt.IsZero():
+			return wrap(ErrInvalidGrant, "credential family revoked")
+		case sp.status == "rotated" && sp.usedAt.IsZero():
+			// A successor an idempotent retry superseded (spent without being used): nobody legitimately holds
+			// it, so presenting it is a replay.
+			return reuse(reasonReuseSuperseded)
+		case sp.status == "rotated":
+			if !s.sameMint(sp, mr.MintID) {
+				return reuse(reasonReuse)
+			}
+			if now.Sub(sp.usedAt) > s.cfg.MintRetryWindow {
+				return reuse(reasonReuseWindow)
+			}
+			tok, why, rerr := s.reissueTx(ctx, tx, sp, fam, mr)
+			if rerr != nil {
+				return rerr
+			}
+			if why != "" {
+				return reuse(why)
+			}
+			out, retried = tok, fid
+			return nil
+		case sp.status != "active":
 			return wrap(ErrInvalidGrant, "parent credential revoked")
-		case !now.Before(parseTS(idle)), !now.Before(fam.ExpiresAt):
+		case !now.Before(parseTS(sp.idle)), !now.Before(fam.ExpiresAt):
 			return wrap(ErrInvalidGrant, "parent credential expired")
 		}
-		p, ok, err := s.principal(ctx, tx, fam.Principal)
+		p, err := s.livePrincipal(ctx, tx, fam)
 		if err != nil {
 			return err
-		}
-		if !ok || p.Disabled || s.Deny.Denied(libauth.Principal{ID: p.Sub}) {
-			return wrap(ErrInvalidGrant, "principal disabled")
 		}
 		// Choose the grant and mint before rotating: a refused mint must not cost the caller its parent.
 		tok, err := s.mintTx(ctx, tx, p, fam, mr, fam.ExpiresAt)
 		if err != nil {
 			return err
 		}
-		res, err := tx.ExecContext(ctx, `UPDATE parents SET status = 'rotated', used_at = ? WHERE id = ? AND status = 'active'`, ts(now), pid)
+		nextID, next, nextIdle, err := s.newParent(ctx, tx, fid)
+		if err != nil {
+			return err
+		}
+		mintHash := ""
+		if mr.MintID != "" {
+			mintHash = hashMintID(mr.MintID)
+		}
+		res, err := tx.ExecContext(ctx, `UPDATE parents SET status = 'rotated', used_at = ?, mint_hash = ?, successor = ?, minted_jti = ?
+			WHERE id = ? AND status = 'active'`, ts(now), mintHash, nextID, tok.JTI, sp.id)
 		if err != nil {
 			return err
 		}
 		if n, _ := res.RowsAffected(); n != 1 {
 			return wrap(ErrInvalidGrant, "parent credential already used")
-		}
-		next, nextIdle, err := s.newParent(ctx, tx, fid)
-		if err != nil {
-			return err
 		}
 		tok.RefreshToken, tok.RefreshExpiresAt = next, nextIdle
 		out = tok
@@ -178,7 +236,99 @@ func (s *Service) Refresh(ctx context.Context, secret string, mr MintRequest) (T
 		}
 		return Token{}, wrap(ErrInvalidGrant, "parent credential reuse detected; the credential family is revoked")
 	}
+	if retried != "" {
+		slog.Info("warden: a rotation whose answer was lost was retried; successor reissued", "family", retried)
+		if err := s.reloadDeny(ctx); err != nil {
+			slog.Error("warden: deny-list reload failed", "err", err)
+		}
+	}
 	return out, nil
+}
+
+// sameMint reports whether a retry carries the mint id recorded with sp's rotation. A rotation recorded
+// without one (an old client, or a row from before mint ids) never matches.
+func (s *Service) sameMint(sp spentParent, mintID string) bool {
+	if s.cfg.MintRetryWindow < 0 || sp.mintHash == "" || mintID == "" || sp.successor == "" || sp.usedAt.IsZero() {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(sp.mintHash), []byte(hashMintID(mintID))) == 1
+}
+
+// livePrincipal loads the family's principal and refuses a disabled one.
+func (s *Service) livePrincipal(ctx context.Context, tx store.Tx, fam family) (Principal, error) {
+	p, ok, err := s.principal(ctx, tx, fam.Principal)
+	if err != nil {
+		return Principal{}, err
+	}
+	if !ok || p.Disabled || s.Deny.Denied(libauth.Principal{ID: p.Sub}) {
+		return Principal{}, wrap(ErrInvalidGrant, "principal disabled")
+	}
+	return p, nil
+}
+
+// reissueTx answers an idempotent retry of sp's rotation (same mint id, inside the window). If the successor
+// that rotation issued was never used, it mints again, makes that successor spent (presenting it later is
+// reuse), issues a fresh one in its place and denies the access token the lost answer carried. If the
+// successor was used (or is otherwise not active), it returns a reuse reason and the caller revokes the
+// family. A refused mint (no live grant) changes nothing, as on a first attempt.
+func (s *Service) reissueTx(ctx context.Context, tx store.Tx, sp spentParent, fam family, mr MintRequest) (Token, string, error) {
+	now := s.now()
+	var succStatus string
+	err := tx.QueryRowContext(ctx, `SELECT status FROM parents WHERE id = ? AND family = ?`, sp.successor, sp.family).Scan(&succStatus)
+	if errors.Is(err, sql.ErrNoRows) || err == nil && succStatus != "active" {
+		return Token{}, reasonReuseUsed, nil
+	}
+	if err != nil {
+		return Token{}, "", err
+	}
+	if !now.Before(fam.ExpiresAt) {
+		return Token{}, "", wrap(ErrInvalidGrant, "parent credential expired")
+	}
+	p, err := s.livePrincipal(ctx, tx, fam)
+	if err != nil {
+		return Token{}, "", err
+	}
+	tok, err := s.mintTx(ctx, tx, p, fam, mr, fam.ExpiresAt)
+	if err != nil {
+		return Token{}, "", err
+	}
+	// The unused successor is spent: nobody legitimately holds it now, so whoever presents it is replaying.
+	res, err := tx.ExecContext(ctx, `UPDATE parents SET status = 'rotated' WHERE id = ? AND status = 'active'`, sp.successor)
+	if err != nil {
+		return Token{}, "", err
+	}
+	if n, _ := res.RowsAffected(); n != 1 {
+		return Token{}, reasonReuseUsed, nil
+	}
+	nextID, next, nextIdle, err := s.newParent(ctx, tx, sp.family)
+	if err != nil {
+		return Token{}, "", err
+	}
+	res, err = tx.ExecContext(ctx, `UPDATE parents SET successor = ?, minted_jti = ? WHERE id = ? AND successor = ?`,
+		nextID, tok.JTI, sp.id, sp.successor)
+	if err != nil {
+		return Token{}, "", err
+	}
+	if n, _ := res.RowsAffected(); n != 1 {
+		return Token{}, "", wrap(ErrConflict, "the rotation changed during the retry")
+	}
+	if sp.mintedJTI != "" {
+		// Deny the access token the lost answer carried, for as long as it could live.
+		var exp sql.NullString
+		if err := tx.QueryRowContext(ctx, `SELECT expires_at FROM minted WHERE jti = ?`, sp.mintedJTI).Scan(&exp); err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return Token{}, "", err
+		}
+		if until := nullTS(exp); until.After(now) {
+			if err := s.denyTx(ctx, tx, "jti", sp.mintedJTI, until.Add(issuer.Leeway), "mint retry: the answer was lost"); err != nil {
+				return Token{}, "", err
+			}
+		}
+	}
+	if err := s.audit(ctx, tx, "warden", "family.mint_retry", sp.family, map[string]any{"outcome": "successor reissued"}); err != nil {
+		return Token{}, "", err
+	}
+	tok.RefreshToken, tok.RefreshExpiresAt = next, nextIdle
+	return tok, "", nil
 }
 
 // mintTx picks the grant that covers mr for p and signs a token bounded by the grant, the kind's TTL and

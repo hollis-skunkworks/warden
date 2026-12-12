@@ -75,6 +75,7 @@ warden:
     jwks_url: https://gatecrasher.example/api/gate/v1/jwks.json   # or jwks_file: a pinned JWKS
     token_file: ~/.config/warden/gatecrasher.token                 # 0600; the bearer Warden presents
     owner: human:owner                                             # Gatecrasher approvals.owner.sub: the only critical decider
+  mint_retry_window: 72h                  # how long a rotation whose answer was lost can be retried (default 72h; off: never)
 ```
 
 Resource servers trust Warden with the auth module's existing settings: `auth.issuer` = Warden's issuer,
@@ -146,18 +147,27 @@ revoke`. The 00002 migration only adds a table and a column.
 
 Parent credentials rotate on every mint, and presenting a spent parent revokes its whole family (every
 audience minted from that file, a seat's included). `client.Minter` therefore never presents a parent
-whose last rotation has an unknown outcome:
+whose last rotation has an unknown outcome, **except as a retry Warden recognizes**. Since mint ids
+(docs/mint-retry-contract.md), recovery is automatic: a Minter retries the rotation with the same parent
+and the same mint id once Warden answers again, and Warden returns a fresh successor without revoking the
+family. An operator is needed only for the cases in the table below: a dead marker, a marker without a
+mint id, another tool's marker, a Warden that does not answer retries, or a retry past the window.
 
-- Under `<file>.lock` it writes `<file>.inflight` (fsync'd) before sending. The marker holds the start
-  time, the audience, the pid and a fingerprint (`sha256:` + 16 hex) of the parent it presented, never
-  the parent itself.
+What the Minter does:
+
+- It waits for `<file>.lock` interruptibly. A caller whose context ends, or a `warden` command that
+  receives SIGINT or SIGTERM, gives up while waiting, before it writes anything or sends anything.
+- Under the lock it writes `<file>.inflight` (fsync'd) before sending. The marker holds the start time,
+  the audience, the pid, a fingerprint (`sha256:` + 16 hex) of the parent it presented (never the parent
+  itself), and the **mint id** sent with the request. The mint id is at the parent's trust level, like
+  the file beside it, and is never logged.
 - A context that is already done never writes a marker.
 - The caller's context is honored only until the marker is written. From then on the rotation runs on the
   Minter's own deadline (`Minter.SendTimeout`, default the HTTP client's `Timeout`, else 30s), detached
   from the caller's cancellation. So a shutdown or a short request deadline mid-refresh still completes and
   saves the rotation, and the caller gets the token. Only an answer slower than that deadline is uncertain.
 - It removes the marker once the successor is durably installed (temp file, fsync, rename, directory
-  fsync), or when the refusal was **definite**:
+  fsync), or when the refusal of a **first** attempt was **definite**:
   - a 4xx **with Warden's OAuth error body** (`invalid_scope`, `invalid_request`,
     `unsupported_grant_type`). Warden mints and rotates in one transaction and writes nothing on a refusal.
     Any other 4xx (a proxy's 403/404, an HTML page) is uncertain;
@@ -168,32 +178,55 @@ whose last rotation has an unknown outcome:
     (`GetConn`) and **never handed one to the request** (no `GotConn`). A timeout or cancellation by
     itself proves nothing (on HTTP/2 the request can still be flushed after RoundTrip returned), and a
     transport that reports no trace events at all is never "never sent".
+
+  A definite refusal of a **retry** keeps the marker, because the first attempt's outcome is still
+  unknown.
 - `invalid_grant` (400) means Warden refused the parent itself: spent, replayed (the family is then
-  revoked), expired, or its principal disabled. The marker is rewritten with `"state":"dead"`. Every later
-  mint fails at once with `client.ParentDeadError` (`errors.Is(err, client.ErrParentDead)`; `IsCode(err,
-  "invalid_grant")` still holds) and sends nothing, until a new parent is installed.
+  revoked), expired, its principal disabled, or a retry Warden did not accept (past the window, or after
+  the successor was used: Warden treats that as reuse). The marker is rewritten with `"state":"dead"`.
+  Every later mint fails at once with `client.ParentDeadError` (`errors.Is(err, client.ErrParentDead)`;
+  `IsCode(err, "invalid_grant")` still holds) and sends nothing, until a new parent is installed.
 - The Client's HTTP client **must not retry** on its own. The Minter cannot see a retrying transport,
   which would present the parent twice. A custom RoundTripper that does not report through
   `net/http/httptrace` is never classified "never sent" (that is conservative). A client `Timeout` or a
   context deadline that fires before the transport reports `GetConn` is uncertain too.
 - Everything else is **uncertain**, and the marker stays:
   - a transport error once the request may have left (reset, EOF, timeout);
-  - a 5xx, since a proxy in front of Warden can answer 502/504 after Warden committed;
+  - a 5xx, since a proxy in front of Warden can answer 502/504 after Warden committed (this is what
+    happened on 2026-12-01 and 2026-12-12 while Warden restarted behind Caddy);
   - a cut or unreadable 200, or a 200 without a next parent;
   - a failure, or a crash, while saving the successor.
-- While the marker names the parent on file, every `Mint` by any Minter (any audience, any process,
-  after a restart) fails at once with `client.RotationUncertainError` (`errors.Is(err,
-  client.ErrRotationUncertain)`). It sends nothing. The error names the file and the marker and carries
-  no credential.
+- While an uncertain marker with a mint id names the parent on file, a `Mint` by any Minter (any
+  audience, any process, after a restart) **retries** at most once per call, paced per marker: 5s after
+  the previous attempt, doubling to at most 5 minutes (the `attempts` and `last_attempt_at` fields). Before
+  sending the parent it fetches Warden's discovery document. If that fails, or the document advertises no
+  `mint_retry_window_seconds`, the parent is not sent and the attempt is counted. A paced or probed call
+  fails at once with `client.RotationUncertainError` (`errors.Is(err, client.ErrRotationUncertain)`,
+  `Retrying` true, `NextAttempt` set). The error names the file and the marker and carries no credential.
+  Warden answers the retry (see docs/mint-retry-contract.md):
+  - the first attempt never reached Warden (the 502 case): the parent is still active and rotates normally;
+  - it did, and the successor was never used: a fresh successor, the lost one spent, the lost access token
+    denied, the family live (audited `family.mint_retry`);
+  - the successor was used, or the window (`warden.mint_retry_window`, default 72h from the original
+    rotation) has passed: reuse, and the family is revoked. The marker turns dead.
+- A marker **without** a mint id (written by a client from before mint ids) or in another tool's format
+  keeps the old rule: every mint fails at once with `RotationUncertainError` (`Retrying` false) and sends
+  nothing, until an operator recovers it as below. So does a marker whose retries meet a Warden that does
+  not answer them (`mint_retry_window_seconds` absent or 0), which keeps probing at the 5-minute cap.
+
+**Do not delete a marker that carries a `mint_id`.** It holds the only key that lets Warden recognize the
+retry. Without it, the next mint presents a parent that may be spent with no key, and that revokes the
+family.
 
 **Telling the cases apart.** There is no safe probe that uses the parent, because presenting it is the
 hazard. Instead:
 
 | What you see | What happened | Do |
 |---|---|---|
+| A marker with a `mint_id`, `"state":"inflight"` | An uncertain rotation the Minter is retrying | Nothing. It settles on the next mint after Warden answers. If it does not, check that Warden is reachable from the app and that `GET <public_url>/.well-known/oauth-authorization-server` shows `mint_retry_window_seconds` > 0 |
 | A marker in this client's format whose fingerprint differs from the file's parent | The file was replaced after the uncertain rotation (recovered, or a crash after the successor was saved) | Nothing: the next mint removes it |
-| A marker matching the file, `GET /api/v1/families?principal=<sub>` (owner token) shows the family revoked | The rotation landed and the parent was replayed (by another tool), or the family was revoked | Install a new parent (below) |
-| A marker matching the file, the family live, and `GET /api/v1/audit?subject=<sub>` shows no `family.create`/rotation activity at the marker's `started_at` | Most likely the request never landed. Note that rotations themselves are not audited (gap below) | Install a new parent (safe), or delete the marker to try the same parent once more. If it was spent, that one mint revokes the family |
+| A marker without a `mint_id`, matching the file, `GET /api/v1/families?principal=<sub>` (owner token) shows the family revoked | The rotation landed and the parent was replayed (by another tool), or the family was revoked | Install a new parent (below) |
+| A marker without a `mint_id`, matching the file, the family live, and `GET /api/v1/audit?subject=<sub>` shows no `family.create`/rotation activity at the marker's `started_at` | Most likely the request never landed. Note that rotations themselves are not audited (gap below) | Install a new parent (safe), or delete the marker to try the same parent once more. If it was spent, that one mint revokes the family |
 | A marker with `"state":"dead"` | Warden refused the parent (invalid_grant): spent, revoked, expired, or its principal disabled | Install a new parent. If the cause was a disabled principal and the owner re-enabled it (so the parent works again), delete the marker instead: the dead state does not clear on its own while the file is unchanged |
 | A marker not in this client's format (not `version` 1 with a `sha256:` + 16 lowercase hex fingerprint), e.g. a timestamp from Surface's/Basalisk's `wardentoken` | Unknown: another tool's uncertain rotation | Same as the "family live" row; it clears only when deleted |
 
@@ -210,11 +243,23 @@ hazard. Instead:
 2. Revoke the old family if it may still be live: `warden` owner token, `POST /api/v1/families/<id>/revoke`
    (family ids are on the poll/`seat add` answers and in `GET /api/v1/families`).
 
-Deleting the marker without installing a new parent is only for a request you have shown never reached
-Warden.
+Deleting the marker without installing a new parent is only for a marker **without** a `mint_id`, and only
+for a request you have shown never reached Warden.
 
-**Proposed server check (not built).** Rotations are not audited, so an operator cannot prove a request
-"never landed". A family-level, parent-free check would close that gap. For example, `GET
+**Deploy and rollback.** Mint retries need migration 00004, which only adds three columns to `parents`
+(`mint_hash`, `successor`, `minted_jti`, each `TEXT NOT NULL DEFAULT ''`). Existing rows stay valid and keep
+their meaning: a rotation recorded without a mint id never matches a retry. Apply it with the usual deploy
+step (`warden db migrate --store data` with the migration login). Deploy Warden before updating clients.
+A new client facing an old Warden sees no `mint_retry_window_seconds` and never retries. To run an older
+binary, first remove the columns with the migration login (the older binary's schema verify is exact):
+`ALTER TABLE parents DROP COLUMN minted_jti; ALTER TABLE parents DROP COLUMN successor; ALTER TABLE parents
+DROP COLUMN mint_hash; DELETE FROM goose_db_version_data WHERE version_id = 4;` (the data store's version
+table). Markers waiting to retry then stay blocked (the old Warden advertises no window) until Warden is
+upgraded again or an operator recovers them.
+
+**Proposed server check (not built).** Ordinary rotations are not audited (idempotent retries are:
+`family.mint_retry`), so for a marker without a mint id an operator cannot prove a request "never
+landed". A family-level, parent-free check would close that gap. For example, `GET
 /api/v1/families/{id}` (owner, or the family's own principal on another family) answering `{revoked,
 generation, last_rotated_at}`, plus a `parent_fingerprint` of the active parent in the same 64-bit
 `sha256:` form the marker uses. With it, "the active parent's fingerprint equals the marker's" proves the

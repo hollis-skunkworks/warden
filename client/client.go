@@ -170,7 +170,19 @@ type Token struct {
 
 // Refresh redeems a parent credential for a token. The answer carries the next parent; the old one is spent.
 func (c *Client) Refresh(ctx context.Context, parent, audience string, scopes []string, ttl time.Duration) (Token, error) {
+	return c.RefreshWithMintID(ctx, parent, "", audience, scopes, ttl)
+}
+
+// RefreshWithMintID is Refresh with an idempotency key for this rotation attempt (the mint_id form field).
+// Warden records it with the rotation; presenting the same spent parent again with the same mintID, inside
+// Warden's mint retry window and before the successor was used, answers a fresh successor instead of
+// revoking the family. Keep mintID beside the parent (same trust level) until the outcome is certain, and
+// never log it. "" sends none (Refresh).
+func (c *Client) RefreshWithMintID(ctx context.Context, parent, mintID, audience string, scopes []string, ttl time.Duration) (Token, error) {
 	v := url.Values{"grant_type": {"refresh_token"}, "refresh_token": {parent}}
+	if mintID != "" {
+		v.Set("mint_id", mintID)
+	}
 	if audience != "" {
 		v.Set("audience", audience)
 	}
@@ -188,6 +200,21 @@ func (c *Client) Refresh(ctx context.Context, parent, audience string, scopes []
 	var t Token
 	err := cc.do(ctx, http.MethodPost, "/v1/token", strings.NewReader(v.Encode()), "application/x-www-form-urlencoded", false, &t)
 	return t, err
+}
+
+// Metadata is the part of Warden's RFC 8414 discovery document the client reads.
+type Metadata struct {
+	Issuer        string `json:"issuer"`
+	TokenEndpoint string `json:"token_endpoint"`
+	// MintRetryWindowSeconds is how long after a rotation Warden answers a retry with the same parent and
+	// mint_id. 0 (or absent: a Warden from before mint ids) means it does not: a retry would be reuse.
+	MintRetryWindowSeconds int64 `json:"mint_retry_window_seconds"`
+}
+
+// Metadata reads /.well-known/oauth-authorization-server (open, sends no credential).
+func (c *Client) Metadata(ctx context.Context) (Metadata, error) {
+	var m Metadata
+	return m, c.do(ctx, http.MethodGet, "/.well-known/oauth-authorization-server", nil, "", false, &m)
 }
 
 // Refresher builds a libs auth Refresher over the minter (renews at two thirds of each token's life).

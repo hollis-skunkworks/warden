@@ -78,7 +78,18 @@ type Config struct {
 	ApprovalOwner string
 	// MaxPendingEnrollments bounds the open enrollment endpoint.
 	MaxPendingEnrollments int
+	// MintRetryWindow is how long after a parent was spent a retry of that same rotation (same parent, same
+	// mint_id) is still answered idempotently instead of as reuse. Zero takes DefaultMintRetryWindow; a
+	// negative value turns idempotent retries off (every replay is reuse, as before mint ids).
+	MintRetryWindow time.Duration
 }
+
+// DefaultMintRetryWindow is the default MintRetryWindow: 72 hours. A client retries a rotation whose answer
+// it lost as soon as Warden answers again, so the window has to outlast a Warden outage plus a client that is
+// itself down (a laptop asleep over a weekend). The 2026-12-12 outage left apps stuck about 15 hours; 72 hours
+// covers that several times over, and a whole weekend. Past it, a retry is reuse and revokes the family, which
+// is today's outcome (re-enroll). It stays well inside ParentIdle (30 days).
+const DefaultMintRetryWindow = 72 * time.Hour
 
 func (c *Config) defaults() {
 	if c.Issuer == "" {
@@ -107,6 +118,9 @@ func (c *Config) defaults() {
 	set(&c.EnrollTTL, 24*time.Hour)
 	set(&c.DeviceTTL, 15*time.Minute)
 	set(&c.DeviceInterval, 5*time.Second)
+	if c.MintRetryWindow == 0 {
+		c.MintRetryWindow = DefaultMintRetryWindow
+	}
 	if c.MaxPendingEnrollments <= 0 {
 		c.MaxPendingEnrollments = 100
 	}
@@ -297,6 +311,16 @@ const (
 	pollPrefix   = "wdn_e_"
 	devicePrefix = "wdn_d_"
 )
+
+// mintIDRe is a client's mint id: 22 to 128 URL-safe characters (at least 128 bits when random). Warden's Go
+// client sends "wdn_m_" and 43 random base64url characters.
+var mintIDRe = regexp.MustCompile(`^[A-Za-z0-9_-]{22,128}$`)
+
+// ValidMintID reports whether id can be a mint id.
+func ValidMintID(id string) bool { return mintIDRe.MatchString(id) }
+
+// hashMintID is how a mint id is stored: domain-separated from parent and poll-token hashes.
+func hashMintID(id string) string { return hashSecret("warden-mint-id\x00" + id) }
 
 func hashSecret(secret string) string {
 	sum := sha256.Sum256([]byte(secret))

@@ -81,9 +81,20 @@ func (h *Handler) metadata(w http.ResponseWriter, _ *http.Request) {
 		"requests_endpoint":    b + "/api/v1/requests",
 		"access_token_ttl":     map[string]int{"agent": 900, "session": 900, "human": 900, "app": 3600, "machine": 3600},
 		"refresh_token_rotate": true,
+		// Idempotent mint retries: a refresh_token grant may carry mint_id; a retry of the same rotation with
+		// the same parent and mint_id inside this many seconds is answered instead of revoking the family.
+		// 0: retries are off (or this Warden predates them, when the key is absent).
+		"mint_retry_window_seconds": h.mintRetryWindowSeconds(),
 	}
 	w.Header().Set("Cache-Control", "public, max-age=300")
 	writeJSONRaw(w, http.StatusOK, doc)
+}
+
+func (h *Handler) mintRetryWindowSeconds() int64 {
+	if h.svc == nil {
+		return 0
+	}
+	return max(int64(h.svc.Config().MintRetryWindow/time.Second), 0)
 }
 
 func (h *Handler) denylist(w http.ResponseWriter, r *http.Request) {
@@ -207,6 +218,7 @@ func (h *Handler) token(w http.ResponseWriter, r *http.Request) {
 		if parent == "" {
 			parent, _ = bearer(r)
 		}
+		mr.MintID = v.Get("mint_id") // optional: the client's idempotency key for this rotation attempt
 		tok, err = h.svc.Refresh(r.Context(), parent, mr)
 	case GrantExchange:
 		if st := v.Get("subject_token_type"); st != "" && st != TokenTypeJWT && st != "urn:ietf:params:oauth:token-type:jwt" {

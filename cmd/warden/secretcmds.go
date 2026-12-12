@@ -310,8 +310,14 @@ func fetchFlags(cmd *cobra.Command) *fetchOpts {
 }
 
 // definite reports whether err is a refusal that retrying cannot change: a 4xx from Warden, or a parent
-// credential that must not be presented again (dead, or its last rotation's outcome unknown).
+// credential that must not be presented again (dead, or its last rotation's outcome unknown and not one the
+// Minter retries by itself). A rotation the Minter is retrying (its marker carries a mint id) can settle on
+// a later call, so it is retried here too: a paced call sends nothing.
 func definite(err error) bool {
+	var ue *client.RotationUncertainError
+	if errors.As(err, &ue) && ue.Retrying {
+		return false
+	}
 	if errors.Is(err, client.ErrRotationUncertain) || errors.Is(err, client.ErrParentDead) {
 		return true
 	}

@@ -15,6 +15,7 @@
 //	    issuer: gatecrasher        # iss of signed decisions
 //	    token_file: ""             # bearer Warden presents to Gatecrasher (0600 token file)
 //	    owner: ""                  # Gatecrasher's owner principal id: the only decider of a critical request
+//	  mint_retry_window: 72h       # how long a lost rotation can be retried with its mint_id; 0 or off: never
 //	  vault:
 //	    kek_file: ""               # the vault's key-encryption key (0600, base64 of 32 bytes); empty: vault off
 //	    old_kek_files: []          # earlier KEKs, still opening records sealed before a KEK rotation
@@ -25,6 +26,7 @@ import (
 	"net/url"
 	"sort"
 	"strings"
+	"time"
 )
 
 // Key is the name of the config block.
@@ -63,7 +65,16 @@ type Settings struct {
 	VerificationURI string
 	Approvals       Approvals
 	Vault           Vault
+	// MintRetryWindow is how long a rotation whose answer was lost may be retried with its mint_id. Zero: the
+	// service default (72h). MintRetryOff: retries are off.
+	MintRetryWindow time.Duration
 }
+
+// MintRetryOff is MintRetryWindow when mint_retry_window is "off" or "0".
+const MintRetryOff = time.Duration(-1)
+
+// MaxMintRetryWindow bounds mint_retry_window: a parent goes idle after 30 days anyway.
+const MaxMintRetryWindow = 30 * 24 * time.Hour
 
 // Parse reads the block (nil for a missing one). An unknown key or a bad value is an error naming the key,
 // so a typo is found at startup instead of silently turning a protection off.
@@ -74,10 +85,14 @@ func Parse(raw any) (Settings, error) {
 		if !ok {
 			return s, fmt.Errorf("%s: the config block must be a map", Key)
 		}
-		if err := known(Key, block, "allowed_hosts", "public_url", "issuer", "policy_file", "verification_uri", "approvals", "vault"); err != nil {
+		var err error
+		if err = known(Key, block, "allowed_hosts", "public_url", "issuer", "policy_file", "verification_uri", "approvals", "vault",
+			"mint_retry_window"); err != nil {
 			return s, err
 		}
-		var err error
+		if s.MintRetryWindow, err = mintRetryWindow(block); err != nil {
+			return s, err
+		}
 		if s.AllowedHosts, err = strList(block, Key+".allowed_hosts", "allowed_hosts"); err != nil {
 			return s, err
 		}
@@ -142,6 +157,35 @@ func Parse(raw any) (Settings, error) {
 		return s, fmt.Errorf("%s.approvals.mode: must be fake, gatecrasher or off", Key)
 	}
 	return s, nil
+}
+
+// mintRetryWindow reads mint_retry_window: a Go duration ("72h", "90m"), or "off"/"0" to turn retries off.
+func mintRetryWindow(block map[string]any) (time.Duration, error) {
+	switch v := block["mint_retry_window"].(type) {
+	case int:
+		if v == 0 {
+			return MintRetryOff, nil // YAML `mint_retry_window: 0`
+		}
+	case float64:
+		if v == 0 {
+			return MintRetryOff, nil
+		}
+	}
+	var raw string
+	if err := str(block, Key+".mint_retry_window", "mint_retry_window", &raw); err != nil {
+		return 0, err
+	}
+	switch raw {
+	case "":
+		return 0, nil
+	case "off", "0":
+		return MintRetryOff, nil
+	}
+	d, err := time.ParseDuration(raw)
+	if err != nil || d <= 0 || d > MaxMintRetryWindow {
+		return 0, fmt.Errorf("%s.mint_retry_window: must be a duration up to %s (e.g. 72h), or off", Key, MaxMintRetryWindow)
+	}
+	return d, nil
 }
 
 func known(name string, block map[string]any, keys ...string) error {
