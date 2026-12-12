@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/hollis-labs/libs/core/store"
 	"github.com/hollis-labs/libs/core/store/migrate"
 	"github.com/hollis-labs/libs/core/store/storetest"
 
@@ -17,6 +18,7 @@ import (
 	"github.com/hollis-labs/warden/internal/policy"
 	"github.com/hollis-labs/warden/internal/service"
 	"github.com/hollis-labs/warden/internal/storage"
+	"github.com/hollis-labs/warden/internal/vault"
 )
 
 // clock is a settable test clock.
@@ -39,6 +41,9 @@ type harness struct {
 	fake  *approval.Fake
 	clock *clock
 	owner service.Caller
+	st    *store.Store
+	// kek is the vault's key-encryption key (a fresh random one per harness).
+	kek vault.KEK
 }
 
 const iss = "https://warden.test"
@@ -66,12 +71,16 @@ func newHarness(t *testing.T) *harness {
 	clk := &clock{t: time.Now().UTC().Truncate(time.Second)}
 	fake := approval.NewFake()
 	fake.Now = clk.Now
-	svc, err := service.New(ctx, service.Options{Store: st, Keys: keys, Rules: rules, Approver: fake, DecisionKeys: fake.Keys(),
-		Config: service.Config{Issuer: iss, VerificationURI: "https://warden.test/v1/device"}, Now: clk.Now})
+	kek, _, err := vault.GenerateKEK()
 	if err != nil {
 		t.Fatal(err)
 	}
-	return &harness{t: t, ctx: ctx, svc: svc, fake: fake, clock: clk,
+	svc, err := service.New(ctx, service.Options{Store: st, Keys: keys, Rules: rules, Approver: fake, DecisionKeys: fake.Keys(),
+		Config: service.Config{Issuer: iss, VerificationURI: "https://warden.test/v1/device"}, Now: clk.Now, Vault: &vault.Sealer{Active: kek}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &harness{t: t, ctx: ctx, svc: svc, fake: fake, clock: clk, st: st, kek: kek,
 		owner: service.Caller{Sub: "user:1", Kind: service.KindHuman, Scopes: []string{"*"}, Admin: true, Human: true}}
 }
 

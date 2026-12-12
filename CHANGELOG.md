@@ -9,6 +9,20 @@ refuses a tag whose CHANGELOG has no heading for it.
 
 ## Unreleased
 
+### Added
+
+- The vault (milestone 2): a durable backend in Warden's data store (migration 00003: `vault_secrets`,
+  `vault_readers`), envelope-encrypted under a KEK file (`warden.vault.kek_file`, `old_kek_files`). The owner
+  puts and rotates secrets from a 0600 file or stdin (`warden secret put`, `import-env`), allows principals by
+  reference or scope (`allow`, `disallow`, `readers`), lists and deletes. A principal fetches what it may read
+  with its own parent credential: `warden secret exec -- <command>` (environment, nothing on disk) or
+  `warden secret env --out FILE` (0600). A fetch retries an unreachable Warden for `--retry-for` and then fails;
+  it never delivers an empty or partial set. Every put, rotation, delete, allow, read and refused read is
+  audited by reference and version, never by value. Routes under `/api/v1/vault/`. A KEK that does not load
+  leaves the vault off and never stops the issuer. Managing the vault needs `warden.vault.write` (the vault
+  operator; critical tier, so an owner-approved grant): it never reads values it was not allowed and cannot
+  allow itself. docs/runbook.md: Vault.
+
 ## [0.2.0] - 2026-12-04
 
 ### Fixed

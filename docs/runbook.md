@@ -313,3 +313,111 @@ never put them in config or on a command line. Put the schema in the DSN (`searc
 
 Back up the default store, `warden.db` (identity), and the `issuer/` key directory together, in addition
 to the Postgres database.
+
+## Vault (milestone 2): provider keys for services
+
+Warden stores a service's third-party keys sealed, and the service fetches them at start with its own
+parent credential. No person, keyring or desktop session is involved.
+
+**Storage.** `vault_secrets` (Warden's data store, Postgres in production) keeps every version of every
+secret as envelope ciphertext: the value under a fresh AES-256-GCM data key, the data key wrapped by the
+key-encryption key (KEK), both bound by AAD to the reference and version. `vault_readers` lists who may read
+what. No column holds a value. The KEK is a 0600 file outside the database (`warden.vault.kek_file`), so a
+database dump alone opens nothing. Keep an escrow copy of the KEK with the owner: losing it loses every
+stored value (the services' keys can be re-put from their providers).
+
+```yaml
+warden:
+  vault:
+    kek_file: ~/.config/warden/vault.kek      # 0600; `warden secret kek-generate --out FILE`
+    old_kek_files: []                         # earlier KEKs after a rotation (records sealed under them still open)
+```
+
+Without `kek_file` the vault is off: its routes answer 503 and everything else works. A KEK that fails to
+load is logged and leaves the vault off; it never stops the issuer.
+
+**References and names.** `warden://<scope>/<name>`, lowercase. A fetch delivers each secret as an
+environment variable: the name upper-cased, `-` and `.` as `_` (`warden://design-suite/openai_api_key` →
+`OPENAI_API_KEY`). The scope is usually the service's id.
+
+**Vault operator.** Managing the vault needs `warden.vault.write`: put, rotate, delete, allow, disallow and
+list readers, nothing else. It never reads a value it was not allowed, cannot allow itself and is not
+`warden.admin`. Asking for it is critical tier (authority over Warden), so the owner approves it on a
+Gatecrasher card; the owner's own key also covers it, but agents use the operator principal:
+
+```sh
+warden enroll --sub app:warden-vault-operator --kind app --audience warden --scope warden.read,warden.vault.write \
+  --out ~/.config/warden/vault-operator.parent --wait 72h      # anonymous: raises the owner's card
+```
+
+The managing commands below mint with `warden.read warden.vault.write` from `--credential`. Values come
+from a 0600 file or stdin, never an argument, and are never printed:
+
+```sh
+warden secret put warden://design-suite/openai_api_key --from-file VALUE_FILE   # or: ... < VALUE_FILE
+warden secret import-env --scope design-suite --from-file ~/.config/design-suite/secrets.env   # every KEY=value
+warden secret allow 'warden://design-suite/*' --principal service:design-suite                 # or one reference
+warden secret list [--scope design-suite]      # names, versions, KEK id, times
+warden secret readers [--principal service:design-suite]
+warden secret disallow 'warden://design-suite/*' --principal service:design-suite
+warden secret delete warden://design-suite/openai_api_key                       # every version
+```
+
+A second `put` of the same reference is a rotation: a new version, which every later fetch gets. Only the
+owner and the vault operator put, rotate, delete and allow. Nobody reads without an allow entry, the owner
+and the operator included.
+
+**A service's identity.** Enroll the service once and keep its parent credential in a 0600 file only it
+uses (the Minter rotates it on every start):
+
+```sh
+warden enroll --token-file owner.key --sub service:design-suite --kind app --out ~/.config/warden/services/design-suite.parent
+```
+
+**Starting a supervised service with its keys.** Wrap the resource's command:
+
+```sh
+warden secret exec --url http://127.0.0.1:18212 --credential ~/.config/warden/services/design-suite.parent \
+  --scope design-suite --require OPENAI_API_KEY -- <the service's command and arguments>
+```
+
+`exec` mints a token, fetches the secrets the principal may read, and replaces itself with the command,
+the secrets in its environment (they replace inherited variables of the same name). Nothing is written to
+disk. `warden secret env --out FILE` writes a 0600 env file instead, for a program that only reads files.
+
+**When Warden is down at service start.** `exec` retries an unreachable or unavailable Warden with backoff
+for `--retry-for` (default 2 minutes), then exits non-zero; the supervisor restarts it. It never starts
+the command with an empty or partial set: no readable secret, or a `--require` name missing, is an error.
+A refusal (401/403/404) is not retried. Use the loopback URL on Warden's own host: a refused connection is a
+definite "never sent" for the parent credential, whereas a reverse proxy's 502 during a Warden restart
+leaves the parent's rotation uncertain, and the Minter then stops that file until it is recovered
+("Recovering a rotation with an unknown outcome").
+
+**Audit.** `vault.put`, `vault.rotate`, `vault.delete`, `vault.allow`, `vault.disallow`, `vault.read`,
+`vault.read.denied` and `vault.read.failed`, each with the actor, the reference (subject) and the version
+or principal. No value is ever in a row: `GET /api/v1/audit?subject=warden://design-suite/openai_api_key`.
+
+**KEK rotation.** Generate a new KEK, set it as `kek_file` and move the old one to `old_kek_files`, restart.
+New versions are sealed under the new KEK; old records open under the old one until rotated.
+
+**Rollback.** The 00003 migration only adds `vault_secrets` and `vault_readers`. To run an older binary,
+first remove them with the migration login (the older binary's schema verify is exact):
+`DROP TABLE vault_readers; DROP TABLE vault_secrets; DELETE FROM goose_db_version_data WHERE version_id = 3;` (the data store's version table).
+Services started with `warden secret exec` need their 0600 env files back before that.
+
+API: `POST /api/v1/vault/fetch` and `GET /api/v1/vault/secrets` need `warden.read` (every principal's base
+scope; the service checks the allow list). `POST /api/v1/vault/secrets`, `/vault/secrets/delete`,
+`GET|POST /api/v1/vault/readers` and `/vault/readers/delete` need `warden.vault.write`. MCP has no vault tool: a
+value never goes through a model transcript.
+
+## Defining an audience for a resource server
+
+An audience is a resource server's app id; its scopes are `<audience>.<verb>`. Warden needs no registration
+for either: the rules file decides who gets which grant at which tier, and the resource server trusts
+Warden through `auth.issuer`, `auth.jwks_url`, `auth.denylist_url` and its own audience. Give spend-bearing
+calls their own verb (for example `<audience>.generate`), separate from `.read` and `.write`, so a grant
+or a later budget can single them out. The owner grants seats directly (owner-direct, decided at once):
+
+```sh
+warden request --token-file owner.key --principal agent:<seat> --audience <audience> --scope <audience>.read,<audience>.generate
+```

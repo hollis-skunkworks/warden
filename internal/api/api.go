@@ -30,6 +30,9 @@ const (
 	// ScopeConnect is an authority seat's scope. Routes a seat uses stay on warden.read or warden.request
 	// (so the owner's API keys reach them too); the service checks the seat.
 	ScopeConnect = "warden.connect"
+	// ScopeVault is the vault operator's scope: vault writes and the allow list, nothing else (the owner's
+	// "*" covers it too).
+	ScopeVault = service.VaultScope
 )
 
 // OnBehalfOfHeader is how an authority seat names the signed-in person it acts for.
@@ -66,6 +69,16 @@ func Routes(dev bool) []Route {
 		{http.MethodPost, "/api/v1/principals/disable", ScopeRequest},
 		{http.MethodGet, "/api/v1/audit", ScopeAdmin},
 		{http.MethodPost, "/api/v1/keys/rotate", ScopeAdmin},
+		// The vault. Reading is every principal's base scope; the service checks the allow list, so a
+		// principal opens only what the owner allowed it. Writes and the allow list need warden.vault.write (the
+		// vault operator; the owner's "*" covers it).
+		{http.MethodGet, "/api/v1/vault/secrets", ScopeRead},
+		{http.MethodPost, "/api/v1/vault/fetch", ScopeRead},
+		{http.MethodPost, "/api/v1/vault/secrets", ScopeVault},
+		{http.MethodPost, "/api/v1/vault/secrets/delete", ScopeVault},
+		{http.MethodGet, "/api/v1/vault/readers", ScopeVault},
+		{http.MethodPost, "/api/v1/vault/readers", ScopeVault},
+		{http.MethodPost, "/api/v1/vault/readers/delete", ScopeVault},
 	}
 	if dev {
 		r = append(r,
@@ -124,6 +137,13 @@ func (h *Handler) Mux() *http.ServeMux {
 	mux.HandleFunc("POST /api/v1/principals/disable", h.disable)
 	mux.HandleFunc("GET /api/v1/audit", h.audit)
 	mux.HandleFunc("POST /api/v1/keys/rotate", h.rotate)
+	mux.HandleFunc("GET /api/v1/vault/secrets", h.listSecrets)
+	mux.HandleFunc("POST /api/v1/vault/fetch", h.fetchSecrets)
+	mux.HandleFunc("POST /api/v1/vault/secrets", h.putSecret)
+	mux.HandleFunc("POST /api/v1/vault/secrets/delete", h.deleteSecret)
+	mux.HandleFunc("GET /api/v1/vault/readers", h.listReaders)
+	mux.HandleFunc("POST /api/v1/vault/readers", h.allowReader)
+	mux.HandleFunc("POST /api/v1/vault/readers/delete", h.disallowReader)
 	if h.fake != nil {
 		mux.HandleFunc("GET /api/v1/dev/approvals", h.devList)
 		mux.HandleFunc("POST /api/v1/dev/approvals/{id}/decide", h.devDecide)

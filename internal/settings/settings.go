@@ -15,6 +15,9 @@
 //	    issuer: gatecrasher        # iss of signed decisions
 //	    token_file: ""             # bearer Warden presents to Gatecrasher (0600 token file)
 //	    owner: ""                  # Gatecrasher's owner principal id: the only decider of a critical request
+//	  vault:
+//	    kek_file: ""               # the vault's key-encryption key (0600, base64 of 32 bytes); empty: vault off
+//	    old_kek_files: []          # earlier KEKs, still opening records sealed before a KEK rotation
 package settings
 
 import (
@@ -45,6 +48,12 @@ type Approvals struct {
 	Owner     string
 }
 
+// Vault configures the vault's key-encryption keys.
+type Vault struct {
+	KEKFile     string
+	OldKEKFiles []string
+}
+
 // Settings are the parsed block.
 type Settings struct {
 	AllowedHosts    []string
@@ -53,6 +62,7 @@ type Settings struct {
 	PolicyFile      string
 	VerificationURI string
 	Approvals       Approvals
+	Vault           Vault
 }
 
 // Parse reads the block (nil for a missing one). An unknown key or a bad value is an error naming the key,
@@ -64,20 +74,29 @@ func Parse(raw any) (Settings, error) {
 		if !ok {
 			return s, fmt.Errorf("%s: the config block must be a map", Key)
 		}
-		if err := known(Key, block, "allowed_hosts", "public_url", "issuer", "policy_file", "verification_uri", "approvals"); err != nil {
+		if err := known(Key, block, "allowed_hosts", "public_url", "issuer", "policy_file", "verification_uri", "approvals", "vault"); err != nil {
 			return s, err
 		}
-		if v, present := block["allowed_hosts"]; present && v != nil {
-			list, ok := v.([]any)
+		var err error
+		if s.AllowedHosts, err = strList(block, Key+".allowed_hosts", "allowed_hosts"); err != nil {
+			return s, err
+		}
+		if v, present := block["vault"]; present && v != nil {
+			vb, ok := v.(map[string]any)
 			if !ok {
-				return s, fmt.Errorf("%s.allowed_hosts: must be a list of host names", Key)
+				return s, fmt.Errorf("%s.vault: must be a map", Key)
 			}
-			for _, item := range list {
-				name, ok := item.(string)
-				if !ok || strings.TrimSpace(name) == "" {
-					return s, fmt.Errorf("%s.allowed_hosts: every entry must be a non-empty string", Key)
-				}
-				s.AllowedHosts = append(s.AllowedHosts, strings.TrimSpace(name))
+			if err = known(Key+".vault", vb, "kek_file", "old_kek_files"); err != nil {
+				return s, err
+			}
+			if err = str(vb, Key+".vault.kek_file", "kek_file", &s.Vault.KEKFile); err != nil {
+				return s, err
+			}
+			if s.Vault.OldKEKFiles, err = strList(vb, Key+".vault.old_kek_files", "old_kek_files"); err != nil {
+				return s, err
+			}
+			if s.Vault.KEKFile == "" && len(s.Vault.OldKEKFiles) > 0 {
+				return s, fmt.Errorf("%s.vault: old_kek_files need a kek_file", Key)
 			}
 		}
 		for key, dst := range map[string]*string{"public_url": &s.PublicURL, "issuer": &s.Issuer, "policy_file": &s.PolicyFile,
@@ -154,4 +173,24 @@ func str(block map[string]any, name, key string, dst *string) error {
 	}
 	*dst = strings.TrimSpace(s)
 	return nil
+}
+
+func strList(block map[string]any, name, key string) ([]string, error) {
+	v, present := block[key]
+	if !present || v == nil {
+		return nil, nil
+	}
+	list, ok := v.([]any)
+	if !ok {
+		return nil, fmt.Errorf("%s: must be a list of strings", name)
+	}
+	var out []string
+	for _, item := range list {
+		s, ok := item.(string)
+		if !ok || strings.TrimSpace(s) == "" {
+			return nil, fmt.Errorf("%s: every entry must be a non-empty string", name)
+		}
+		out = append(out, strings.TrimSpace(s))
+	}
+	return out, nil
 }

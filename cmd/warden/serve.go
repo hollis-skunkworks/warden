@@ -6,6 +6,9 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
+	"os"
+	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -25,6 +28,7 @@ import (
 	"github.com/hollis-labs/warden/internal/policy"
 	"github.com/hollis-labs/warden/internal/service"
 	"github.com/hollis-labs/warden/internal/settings"
+	"github.com/hollis-labs/warden/internal/vault"
 )
 
 func serveCmd(ctx context.Context, app *module.App) *cobra.Command {
@@ -94,6 +98,35 @@ func approvals(cfg settings.Approvals) (approval.Approver, approval.KeySet, *app
 	}
 }
 
+// openVault loads the vault's key-encryption keys: nil without a kek_file (vault off).
+func openVault(cfg settings.Vault) (*vault.Sealer, error) {
+	if cfg.KEKFile == "" {
+		return nil, nil
+	}
+	active, err := vault.LoadKEKFile(expandHome(cfg.KEKFile))
+	if err != nil {
+		return nil, fmt.Errorf("warden.vault.kek_file: %w", err)
+	}
+	s := &vault.Sealer{Active: active}
+	for _, p := range cfg.OldKEKFiles {
+		k, err := vault.LoadKEKFile(expandHome(p))
+		if err != nil {
+			return nil, fmt.Errorf("warden.vault.old_kek_files: %w", err)
+		}
+		s.Old = append(s.Old, k)
+	}
+	return s, nil
+}
+
+func expandHome(p string) string {
+	if rest, ok := strings.CutPrefix(p, "~/"); ok {
+		if home, err := os.UserHomeDir(); err == nil {
+			return filepath.Join(home, rest)
+		}
+	}
+	return p
+}
+
 // serve runs the HTTP host until ctx ends. ready, when set, learns the bound address.
 func serve(ctx context.Context, app *module.App, ready func(net.Addr)) error {
 	if guard := auth.Guard(app); guard == nil || string(guard.Mode()) != "enforce" {
@@ -137,8 +170,18 @@ func serve(ctx context.Context, app *module.App, ready func(net.Addr)) error {
 	if fake != nil {
 		slog.Warn("warden: approvals.mode is fake: elevated and critical requests are decided through the owner-only dev routes, not Gatecrasher")
 	}
+	sealer, verr := openVault(cfg.Vault)
+	switch {
+	case verr != nil:
+		// The vault never takes the issuer down with it: the fleet's tokens matter more than a key fetch.
+		slog.Error("warden: the vault is off: its key-encryption key did not load", "err", verr)
+	case sealer == nil:
+		slog.Info("warden: the vault is off (no warden.vault.kek_file)")
+	default:
+		slog.Info("warden: vault on", "kek", sealer.Active.ID(), "old_keks", len(sealer.Old))
+	}
 	svc, err := service.New(ctx, service.Options{Store: st, Keys: issuerKeys, Rules: rules, Approver: approver, DecisionKeys: decisionKeys,
-		Deny: denyList, Config: service.Config{Issuer: cfg.Issuer, VerificationURI: cfg.VerificationURI, ConnectURI: cfg.PublicURL + "/connect", GatecrasherIssuer: cfg.Approvals.Issuer, ApprovalOwner: cfg.Approvals.Owner}})
+		Deny: denyList, Vault: sealer, Config: service.Config{Issuer: cfg.Issuer, VerificationURI: cfg.VerificationURI, ConnectURI: cfg.PublicURL + "/connect", GatecrasherIssuer: cfg.Approvals.Issuer, ApprovalOwner: cfg.Approvals.Owner}})
 	if err != nil {
 		return err
 	}
