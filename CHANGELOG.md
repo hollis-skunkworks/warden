@@ -19,7 +19,9 @@ refuses a tag whose CHANGELOG has no heading for it.
   `warden secret env --out FILE` (0600). A fetch retries an unreachable Warden for `--retry-for` and then fails;
   it never delivers an empty or partial set. Every put, rotation, delete, allow, read and refused read is
   audited by reference and version, never by value. Routes under `/api/v1/vault/`. A KEK that does not load
-  leaves the vault off and never stops the issuer. docs/runbook.md: Vault.
+  leaves the vault off and never stops the issuer. Managing the vault needs `warden.vault.write` (the vault
+  operator; critical tier, so an owner-approved grant): it never reads values it was not allowed and cannot
+  allow itself. docs/runbook.md: Vault.
 
 ## [0.2.0] - 2026-12-04
 

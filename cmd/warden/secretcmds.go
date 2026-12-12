@@ -27,15 +27,25 @@ import (
 func secretCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "secret",
-		Short: "The vault: put, rotate and allow secrets (owner); fetch them at process start (exec, env)",
+		Short: "The vault: put, rotate and allow secrets (vault operator); fetch them at process start (exec, env)",
 		Long: "Secrets are stored sealed (a fresh data key per value, wrapped by Warden's key-encryption key) under warden:// " +
 			"references, e.g. warden://design-suite/openai_api_key, delivered as the environment variable OPENAI_API_KEY. " +
-			"The owner puts, rotates and allows; a principal reads what it was allowed with its own parent credential. " +
+			"The vault operator (scope warden.vault.write, an owner-approved grant) puts, rotates and allows; a principal reads what it was allowed with its own parent credential. " +
 			"Every put, rotation, read and refused read is audited by reference and version, never by value.",
 	}
 	cmd.AddCommand(secretPutCmd(), secretImportEnvCmd(), secretListCmd(), secretDeleteCmd(), secretAllowCmd(false), secretAllowCmd(true),
 		secretReadersCmd(), secretExecCmd(), secretEnvCmd(), secretKEKCmd())
 	return cmd
+}
+
+// manageScopes are what a vault-managing command mints with from --credential (the vault operator).
+var manageScopes = []string{"warden.read", "warden.vault.write"}
+
+// manageFlags are connFlags for a command that manages the vault.
+func manageFlags(cmd *cobra.Command) *conn {
+	c := connFlags(cmd)
+	c.scopes = manageScopes
+	return c
 }
 
 // readPrivateFile reads a file that must be a regular file readable only by its owner (0600 or 0400).
@@ -115,10 +125,10 @@ func secretPutCmd() *cobra.Command {
 	var from, kind string
 	cmd := &cobra.Command{
 		Use:   "put <warden://scope/name>",
-		Short: "Put or rotate a secret from a 0600 file (--from-file) or stdin (owner)",
+		Short: "Put or rotate a secret from a 0600 file (--from-file) or stdin (vault operator)",
 		Args:  cobra.ExactArgs(1),
 	}
-	c := connFlags(cmd)
+	c := manageFlags(cmd)
 	cmd.Flags().StringVar(&from, "from-file", "", "file holding the value (0600 or 0400); default stdin")
 	cmd.Flags().StringVar(&kind, "kind", "api_key", "api_key, oauth_client, refresh_token, password, private_key or webhook_secret")
 	cmd.RunE = func(cmd *cobra.Command, args []string) error {
@@ -144,10 +154,10 @@ func secretImportEnvCmd() *cobra.Command {
 	var from, scope, only string
 	cmd := &cobra.Command{
 		Use:   "import-env --scope <scope> --from-file <secrets.env>",
-		Short: "Put every KEY=value of a 0600 env file as warden://<scope>/<key> (owner); prints names and versions only",
+		Short: "Put every KEY=value of a 0600 env file as warden://<scope>/<key> (vault operator); prints names and versions only",
 		Args:  cobra.NoArgs,
 	}
-	c := connFlags(cmd)
+	c := manageFlags(cmd)
 	cmd.Flags().StringVar(&from, "from-file", "", "the env file (0600 or 0400; required)")
 	cmd.Flags().StringVar(&scope, "scope", "", "the scope, usually the service's id (required)")
 	cmd.Flags().StringVar(&only, "only", "", "comma-separated keys to import (default all)")
@@ -197,7 +207,7 @@ func secretImportEnvCmd() *cobra.Command {
 func secretListCmd() *cobra.Command {
 	var scope string
 	cmd := &cobra.Command{Use: "list", Short: "List secrets (names, versions, times; never values)", Args: cobra.NoArgs}
-	c := connFlags(cmd)
+	c := manageFlags(cmd)
 	cmd.Flags().StringVar(&scope, "scope", "", "only this scope")
 	cmd.RunE = func(cmd *cobra.Command, _ []string) error {
 		cl, err := c.client(false)
@@ -214,8 +224,8 @@ func secretListCmd() *cobra.Command {
 }
 
 func secretDeleteCmd() *cobra.Command {
-	cmd := &cobra.Command{Use: "delete <warden://scope/name>", Short: "Delete every version of a secret (owner)", Args: cobra.ExactArgs(1)}
-	c := connFlags(cmd)
+	cmd := &cobra.Command{Use: "delete <warden://scope/name>", Short: "Delete every version of a secret (vault operator)", Args: cobra.ExactArgs(1)}
+	c := manageFlags(cmd)
 	cmd.RunE = func(cmd *cobra.Command, args []string) error {
 		cl, err := c.client(false)
 		if err != nil {
@@ -232,12 +242,12 @@ func secretDeleteCmd() *cobra.Command {
 
 func secretAllowCmd(remove bool) *cobra.Command {
 	var principal string
-	use, short := "allow <warden://scope/name | warden://scope/*>", "Let a principal read a secret or a whole scope (owner)"
+	use, short := "allow <warden://scope/name | warden://scope/*>", "Let a principal read a secret or a whole scope (vault operator)"
 	if remove {
-		use, short = "disallow <warden://scope/name | warden://scope/*>", "Remove a principal's read of a secret or scope (owner)"
+		use, short = "disallow <warden://scope/name | warden://scope/*>", "Remove a principal's read of a secret or scope (vault operator)"
 	}
 	cmd := &cobra.Command{Use: use, Short: short, Args: cobra.ExactArgs(1)}
-	c := connFlags(cmd)
+	c := manageFlags(cmd)
 	cmd.Flags().StringVar(&principal, "principal", "", "the reader's sub, e.g. service:design-suite (required)")
 	cmd.RunE = func(cmd *cobra.Command, args []string) error {
 		if principal == "" {
@@ -265,8 +275,8 @@ func secretAllowCmd(remove bool) *cobra.Command {
 
 func secretReadersCmd() *cobra.Command {
 	var principal string
-	cmd := &cobra.Command{Use: "readers", Short: "List who may read what (owner)", Args: cobra.NoArgs}
-	c := connFlags(cmd)
+	cmd := &cobra.Command{Use: "readers", Short: "List who may read what (vault operator)", Args: cobra.NoArgs}
+	c := manageFlags(cmd)
 	cmd.Flags().StringVar(&principal, "principal", "", "only this principal")
 	cmd.RunE = func(cmd *cobra.Command, _ []string) error {
 		cl, err := c.client(false)
@@ -386,6 +396,7 @@ func secretExecCmd() *cobra.Command {
 		Args: cobra.MinimumNArgs(1),
 	}
 	c := connFlags(cmd)
+	c.scopes = []string{"warden.read"}
 	o := fetchFlags(cmd)
 	cmd.RunE = func(cmd *cobra.Command, args []string) error {
 		if c.credential == "" && c.tokenFile == "" {
@@ -460,6 +471,7 @@ func secretEnvCmd() *cobra.Command {
 		Args:  cobra.NoArgs,
 	}
 	c := connFlags(cmd)
+	c.scopes = []string{"warden.read"}
 	o := fetchFlags(cmd)
 	cmd.Flags().StringVar(&out, "out", "", "the env file to write (0600; required); never stdout")
 	cmd.RunE = func(cmd *cobra.Command, _ []string) error {

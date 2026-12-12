@@ -340,8 +340,18 @@ load is logged and leaves the vault off; it never stops the issuer.
 environment variable: the name upper-cased, `-` and `.` as `_` (`warden://design-suite/openai_api_key` →
 `OPENAI_API_KEY`). The scope is usually the service's id.
 
-**Owner operations** (owner token: `--token-file ~/.config/warden/owner.key`). Values come from a 0600 file
-or stdin, never an argument, and are never printed:
+**Vault operator.** Managing the vault needs `warden.vault.write`: put, rotate, delete, allow, disallow and
+list readers, nothing else. It never reads a value it was not allowed, cannot allow itself and is not
+`warden.admin`. Asking for it is critical tier (authority over Warden), so the owner approves it on a
+Gatecrasher card; the owner's own key also covers it, but agents use the operator principal:
+
+```sh
+warden enroll --sub app:warden-vault-operator --kind app --audience warden --scope warden.read,warden.vault.write \
+  --out ~/.config/warden/vault-operator.parent --wait 72h      # anonymous: raises the owner's card
+```
+
+The managing commands below mint with `warden.read warden.vault.write` from `--credential`. Values come
+from a 0600 file or stdin, never an argument, and are never printed:
 
 ```sh
 warden secret put warden://design-suite/openai_api_key --from-file VALUE_FILE   # or: ... < VALUE_FILE
@@ -354,7 +364,8 @@ warden secret delete warden://design-suite/openai_api_key                       
 ```
 
 A second `put` of the same reference is a rotation: a new version, which every later fetch gets. Only the
-owner puts, rotates, deletes and allows. Nobody reads without an allow entry, the owner included.
+owner and the vault operator put, rotate, delete and allow. Nobody reads without an allow entry, the owner
+and the operator included.
 
 **A service's identity.** Enroll the service once and keep its parent credential in a 0600 file only it
 uses (the Minter rotates it on every start):
@@ -396,7 +407,7 @@ Services started with `warden secret exec` need their 0600 env files back before
 
 API: `POST /api/v1/vault/fetch` and `GET /api/v1/vault/secrets` need `warden.read` (every principal's base
 scope; the service checks the allow list). `POST /api/v1/vault/secrets`, `/vault/secrets/delete`,
-`GET|POST /api/v1/vault/readers` and `/vault/readers/delete` need `warden.admin`. MCP has no vault tool: a
+`GET|POST /api/v1/vault/readers` and `/vault/readers/delete` need `warden.vault.write`. MCP has no vault tool: a
 value never goes through a model transcript.
 
 ## Defining an audience for a resource server

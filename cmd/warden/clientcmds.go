@@ -20,6 +20,9 @@ import (
 // value flags; see plan).
 type conn struct {
 	url, credential, tokenFile string
+	// scopes, when set, narrow the Warden token minted from --credential (it then comes from the grant
+	// holding them, e.g. the vault operator's warden.vault.write).
+	scopes []string
 }
 
 func connFlags(cmd *cobra.Command) *conn {
@@ -47,7 +50,7 @@ func (c *conn) client(anonymous bool) (*client.Client, error) {
 		path := c.tokenFile
 		cl.Bearer = func(context.Context) (string, error) { return tokenfile.Read(path) }
 	case c.credential != "":
-		m := &client.Minter{Client: &client.Client{BaseURL: c.url}, ParentFile: c.credential, Audience: "warden"}
+		m := &client.Minter{Client: &client.Client{BaseURL: c.url}, ParentFile: c.credential, Audience: "warden", Scopes: c.scopes}
 		var tok string
 		var exp time.Time
 		cl.Bearer = func(ctx context.Context) (string, error) {

@@ -21,6 +21,14 @@ import (
 // an allowed read. Every put, rotation, delete, allow, read and refused read is audited by reference and
 // version, never by value.
 
+// VaultScope is the vault operator's scope on Warden: put, rotate and delete secrets, allow and disallow
+// readers, list metadata. Nothing else: it reads no value it was not allowed, and it is no warden.admin.
+// A grant of it is critical tier (authority over Warden), so the owner approves it.
+const VaultScope = "warden.vault.write"
+
+// vaultAdmin reports whether c manages the vault: the owner, or a holder of VaultScope.
+func vaultAdmin(c Caller) bool { return c.Admin || slices.Contains(c.Scopes, VaultScope) }
+
 // MaxSecretSize bounds one value.
 const MaxSecretSize = 32 << 10
 
@@ -211,8 +219,8 @@ func prefixCols(prefix, cols string) string {
 
 // PutSecret stores a new version of a secret (the first, or a rotation). Owner only.
 func (s *Service) PutSecret(ctx context.Context, c Caller, in SecretPut) (SecretMeta, error) {
-	if !c.Admin {
-		return SecretMeta{}, wrap(ErrForbidden, "only the owner puts secrets")
+	if !vaultAdmin(c) {
+		return SecretMeta{}, wrap(ErrForbidden, "only the owner or the vault operator puts secrets")
 	}
 	if err := s.sealerReady(); err != nil {
 		return SecretMeta{}, err
@@ -398,14 +406,15 @@ func (s *Service) ListSecrets(ctx context.Context, c Caller, scope string) ([]Se
 		return nil, err
 	}
 	var targets []string
-	if !c.Admin {
+	admin := vaultAdmin(c)
+	if !admin {
 		if targets, err = s.readableTargets(ctx, s.st.Reader(), c.Sub); err != nil {
 			return nil, err
 		}
 	}
 	out := []SecretMeta{}
 	for _, r := range rows {
-		if c.Admin || mayRead(targets, r.meta.Ref, r.meta.Scope) {
+		if admin || mayRead(targets, r.meta.Ref, r.meta.Scope) {
 			out = append(out, r.meta)
 		}
 	}
@@ -414,8 +423,8 @@ func (s *Service) ListSecrets(ctx context.Context, c Caller, scope string) ([]Se
 
 // DeleteSecret removes every version of a secret. Owner only.
 func (s *Service) DeleteSecret(ctx context.Context, c Caller, raw string) error {
-	if !c.Admin {
-		return wrap(ErrForbidden, "only the owner deletes secrets")
+	if !vaultAdmin(c) {
+		return wrap(ErrForbidden, "only the owner or the vault operator deletes secrets")
 	}
 	ref, err := parseRef(raw)
 	if err != nil {
@@ -436,8 +445,11 @@ func (s *Service) DeleteSecret(ctx context.Context, c Caller, raw string) error 
 // AllowSecret lets principal read target (a reference or warden://<scope>/*). Owner only; the principal
 // must be enrolled.
 func (s *Service) AllowSecret(ctx context.Context, c Caller, rawTarget, principal string) (SecretReader, error) {
-	if !c.Admin {
-		return SecretReader{}, wrap(ErrForbidden, "only the owner allows reads")
+	if !vaultAdmin(c) {
+		return SecretReader{}, wrap(ErrForbidden, "only the owner or the vault operator allows reads")
+	}
+	if principal == c.Sub {
+		return SecretReader{}, wrap(ErrForbidden, "a vault manager cannot allow itself to read values")
 	}
 	target, err := parseTarget(rawTarget)
 	if err != nil {
@@ -473,8 +485,8 @@ func (s *Service) AllowSecret(ctx context.Context, c Caller, rawTarget, principa
 
 // DisallowSecret removes an allow entry. Owner only.
 func (s *Service) DisallowSecret(ctx context.Context, c Caller, rawTarget, principal string) error {
-	if !c.Admin {
-		return wrap(ErrForbidden, "only the owner changes who may read")
+	if !vaultAdmin(c) {
+		return wrap(ErrForbidden, "only the owner or the vault operator changes who may read")
 	}
 	target, err := parseTarget(rawTarget)
 	if err != nil {
@@ -492,9 +504,9 @@ func (s *Service) DisallowSecret(ctx context.Context, c Caller, rawTarget, princ
 	})
 }
 
-// ListReaders lists allow entries, optionally for one principal. Owner only.
+// ListReaders lists allow entries, optionally for one principal. The owner or the vault operator.
 func (s *Service) ListReaders(ctx context.Context, c Caller, principal string) ([]SecretReader, error) {
-	if !c.Admin {
+	if !vaultAdmin(c) {
 		return nil, ErrForbidden
 	}
 	q, args := `SELECT target, principal, granted_by, created_at FROM vault_readers`, []any{}

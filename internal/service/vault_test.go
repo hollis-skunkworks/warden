@@ -275,3 +275,46 @@ func TestEnvNames(t *testing.T) {
 		t.Fatal("a lowercase env name accepted")
 	}
 }
+
+// The vault operator (warden.vault.write) manages the vault and nothing else: it puts and allows, but it
+// reads no value, cannot allow itself, and is no admin elsewhere. Asking for the scope is critical tier.
+func TestVaultOperator(t *testing.T) {
+	h := newHarness(t)
+	h.enroll("service:design-suite", service.KindApp)
+	h.enroll("app:warden-vault-operator", service.KindApp)
+	op := service.Caller{Sub: "app:warden-vault-operator", Kind: service.KindApp, Scopes: []string{"warden.read", service.VaultScope}}
+
+	if _, err := h.svc.PutSecret(h.ctx, op, service.SecretPut{Ref: "warden://design-suite/openai_api_key", Value: fakeV1}); err != nil {
+		t.Fatalf("operator put: %v", err)
+	}
+	if _, err := h.svc.AllowSecret(h.ctx, op, "warden://design-suite/*", "service:design-suite"); err != nil {
+		t.Fatalf("operator allow: %v", err)
+	}
+	_, err := h.svc.AllowSecret(h.ctx, op, "warden://design-suite/*", "app:warden-vault-operator")
+	wantErr(t, err, service.ErrForbidden, "operator allows itself")
+	_, err = h.svc.FetchSecrets(h.ctx, op, service.SecretFetch{Scope: "design-suite"})
+	wantErr(t, err, service.ErrForbidden, "operator reads a value")
+	if ms, _ := h.svc.ListSecrets(h.ctx, op, ""); len(ms) != 1 {
+		t.Fatalf("operator list: %+v", ms)
+	}
+	if rs, rerr := h.svc.ListReaders(h.ctx, op, ""); rerr != nil || len(rs) != 1 {
+		t.Fatalf("operator readers: %+v %v", rs, rerr)
+	}
+	if _, err = h.svc.Audit(h.ctx, op, "", 10); err == nil {
+		t.Fatal("the vault operator read the audit log (an admin route)")
+	}
+	got, err := h.svc.FetchSecrets(h.ctx, as("service:design-suite", service.KindApp), service.SecretFetch{Scope: "design-suite"})
+	if err != nil || len(got) != 1 || got[0].Value != fakeV1 {
+		t.Fatalf("reader after operator put: %v", err)
+	}
+	if trail := strings.Join(audits(t, h, "warden://design-suite/openai_api_key"), "|"); !strings.Contains(trail, "app:warden-vault-operator vault.put") {
+		t.Fatalf("operator put not audited under its sub: %s", trail)
+	}
+
+	// Asking for the scope is never ground: the owner decides it (Gatecrasher card).
+	r, err := h.svc.CreateRequest(h.ctx, as("app:warden-vault-operator", service.KindApp),
+		service.RequestInput{Audience: "warden", Scopes: []string{"warden.read", service.VaultScope}})
+	if err != nil || r.Tier != "critical" || r.Status != "pending" {
+		t.Fatalf("vault scope request: %+v %v", r, err)
+	}
+}

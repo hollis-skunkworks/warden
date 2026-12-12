@@ -30,6 +30,9 @@ const (
 	// ScopeConnect is an authority seat's scope. Routes a seat uses stay on warden.read or warden.request
 	// (so the owner's API keys reach them too); the service checks the seat.
 	ScopeConnect = "warden.connect"
+	// ScopeVault is the vault operator's scope: vault writes and the allow list, nothing else (the owner's
+	// "*" covers it too).
+	ScopeVault = service.VaultScope
 )
 
 // OnBehalfOfHeader is how an authority seat names the signed-in person it acts for.
@@ -67,14 +70,15 @@ func Routes(dev bool) []Route {
 		{http.MethodGet, "/api/v1/audit", ScopeAdmin},
 		{http.MethodPost, "/api/v1/keys/rotate", ScopeAdmin},
 		// The vault. Reading is every principal's base scope; the service checks the allow list, so a
-		// principal opens only what the owner allowed it. Writes and the allow list are the owner's.
+		// principal opens only what the owner allowed it. Writes and the allow list need warden.vault.write (the
+		// vault operator; the owner's "*" covers it).
 		{http.MethodGet, "/api/v1/vault/secrets", ScopeRead},
 		{http.MethodPost, "/api/v1/vault/fetch", ScopeRead},
-		{http.MethodPost, "/api/v1/vault/secrets", ScopeAdmin},
-		{http.MethodPost, "/api/v1/vault/secrets/delete", ScopeAdmin},
-		{http.MethodGet, "/api/v1/vault/readers", ScopeAdmin},
-		{http.MethodPost, "/api/v1/vault/readers", ScopeAdmin},
-		{http.MethodPost, "/api/v1/vault/readers/delete", ScopeAdmin},
+		{http.MethodPost, "/api/v1/vault/secrets", ScopeVault},
+		{http.MethodPost, "/api/v1/vault/secrets/delete", ScopeVault},
+		{http.MethodGet, "/api/v1/vault/readers", ScopeVault},
+		{http.MethodPost, "/api/v1/vault/readers", ScopeVault},
+		{http.MethodPost, "/api/v1/vault/readers/delete", ScopeVault},
 	}
 	if dev {
 		r = append(r,
