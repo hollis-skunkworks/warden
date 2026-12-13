@@ -11,6 +11,24 @@ refuses a tag whose CHANGELOG has no heading for it.
 
 ### Added
 
+- Recovery from a rotation with an unknown outcome, without an operator. The client sends a random
+  `mint_id` with each `refresh_token` grant (an optional form field; clients that send none behave as
+  before) and keeps it in the in-flight marker. Warden stores its hash with the rotation (migration 00004:
+  three additive columns on `parents`: `mint_hash`, `successor`, `minted_jti`). Presenting the same spent
+  parent again with the same `mint_id`, within `warden.mint_retry_window` (default 72h, up to 720h; `off`
+  turns retries off) and while the successor that rotation issued was never used, answers a fresh
+  successor. The unused successor becomes spent, the access token of the lost answer is denied, the family
+  stays live, and the retry is audited as `family.mint_retry`. Everything else is reuse, and the family is
+  revoked as before: no or another `mint_id`, a used successor, a retry past the window, or a superseded
+  successor presented. Discovery advertises `mint_retry_window_seconds`. `client.Minter` retries an
+  in-flight marker that carries a mint id at most once per call, paced per marker (5s doubling to 5m). It
+  sends the parent only after Warden's discovery document answers with a window. A marker without a mint
+  id, a dead marker, and a Warden without a window keep the old behavior. New:
+  `Client.RefreshWithMintID`, `Client.Metadata`, `RotationUncertainError.Retrying`/`NextAttempt`.
+  `warden secret exec`/`env` keep retrying such a rotation within `--retry-for` instead of failing at once. Wire
+  contract for other clients (Surface's `wardentoken`): docs/mint-retry-contract.md. Runbook: "Recovering
+  a rotation with an unknown outcome".
+
 - The vault (milestone 2): a durable backend in Warden's data store (migration 00003: `vault_secrets`,
   `vault_readers`), envelope-encrypted under a KEK file (`warden.vault.kek_file`, `old_kek_files`). The owner
   puts and rotates secrets from a 0600 file or stdin (`warden secret put`, `import-env`), allows principals by
@@ -22,6 +40,13 @@ refuses a tag whose CHANGELOG has no heading for it.
   leaves the vault off and never stops the issuer. Managing the vault needs `warden.vault.write` (the vault
   operator; critical tier, so an owner-approved grant): it never reads values it was not allowed and cannot
   allow itself. docs/runbook.md: Vault.
+
+### Fixed
+
+- `warden token` (and every command that takes a parent file's `.lock`) exits promptly on SIGINT or
+  SIGTERM while waiting for the lock, without writing a marker or sending anything. The Minter's waits for
+  the file lock and its in-process lock now end with the caller's context. A blocking `flock` ignored the
+  signal until kill -9.
 
 ## [0.2.0] - 2026-12-04
 

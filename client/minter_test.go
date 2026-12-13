@@ -29,6 +29,7 @@ type issuer struct {
 	current string
 	rotated int
 	calls   atomic.Int64
+	probes  atomic.Int64
 	revoked bool
 	reused  bool
 }
@@ -36,6 +37,13 @@ type issuer struct {
 func newIssuer() *issuer { return &issuer{current: "wdn_p_fam0-gen0"} }
 
 func (s *issuer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path == "/.well-known/oauth-authorization-server" {
+		// A Warden from before mint ids: no mint_retry_window_seconds.
+		s.probes.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"issuer":"warden","token_endpoint":"/v1/token","refresh_token_rotate":true}`))
+		return
+	}
 	s.calls.Add(1)
 	r.Body = http.MaxBytesReader(w, r.Body, 4096)
 	_ = r.ParseForm()
@@ -108,6 +116,11 @@ func newFixture(t *testing.T) *fixture {
 		t.Fatal(err)
 	}
 	t.Cleanup(f.assertNoSecrets)
+	// A fixed clock: the retry pacing never depends on how fast the test runs.
+	old := clock
+	frozen := time.Date(2026, 12, 12, 6, 33, 7, 0, time.UTC)
+	clock = func() time.Time { return frozen }
+	t.Cleanup(func() { clock = old })
 	return f
 }
 
@@ -181,8 +194,9 @@ func TestSuccessiveRotations(t *testing.T) {
 	}
 }
 
-// Test 1: the issuer rotates and the answer is lost. The same Minter, a fresh Minter (a new process) and a
-// Minter for another audience on the same file make no further refresh call and get the recovery error.
+// Test 1: the issuer rotates and the answer is lost. Until the marker's backoff passes, the same Minter, a
+// fresh Minter (a new process) and a Minter for another audience on the same file make no further refresh
+// call and get the error, which says the Minter retries by itself.
 func TestLostAnswerStopsEveryMinter(t *testing.T) {
 	f := newFixture(t)
 	m := f.minter("pipeline")
@@ -192,7 +206,7 @@ func TestLostAnswerStopsEveryMinter(t *testing.T) {
 	f.net.lose.Store(true)
 	_, err := f.mint(m)
 	ue := wantUncertain(t, err, f.file)
-	if ue.Audience != "pipeline" || ue.Cause == "" || f.iss.rotated != 2 {
+	if ue.Audience != "pipeline" || ue.Cause == "" || f.iss.rotated != 2 || !ue.Retrying {
 		t.Fatalf("uncertain error %+v (rotated %d)", ue, f.iss.rotated)
 	}
 	f.net.lose.Store(false)
@@ -553,8 +567,9 @@ func TestRedact(t *testing.T) {
 	if !IsCode(we, "invalid_grant") || strings.Contains(we.Error(), "wdn_p_zzz") {
 		t.Fatalf("redacted *Error: %v", we)
 	}
-	err := redact(errors.New(`Post "x": token wdn_p_abc-DEF_1 and wdn_e_zz and mysecret`), "mysecret")
-	if strings.Contains(err.Error(), "wdn_p_abc") || strings.Contains(err.Error(), "wdn_e_zz") || strings.Contains(err.Error(), "mysecret") {
+	err := redact(errors.New(`Post "x": token wdn_p_abc-DEF_1 and wdn_e_zz and wdn_m_mint-ID_9 and mysecret`), "mysecret")
+	if strings.Contains(err.Error(), "wdn_p_abc") || strings.Contains(err.Error(), "wdn_e_zz") || strings.Contains(err.Error(), "wdn_m_mint") ||
+		strings.Contains(err.Error(), "mysecret") {
 		t.Fatalf("not redacted: %v", err)
 	}
 }
@@ -608,5 +623,67 @@ func TestAnswerSlowerThanSendTimeoutBlocks(t *testing.T) {
 	wantUncertain(t, err, f.file)
 	if f.iss.calls.Load() != calls || f.iss.reused {
 		t.Fatal("the spent parent was presented again")
+	}
+}
+
+// A new client against a Warden from before mint ids: its discovery document advertises no retry window, so
+// after the backoff the Minter probes, presents nothing, and keeps blocking (today's behavior: an operator
+// recovers the file). The old Warden never sees the spent parent, so the family is not revoked.
+func TestNewClientOldWardenDoesNotRetry(t *testing.T) {
+	f := newFixture(t)
+	f.net.lose.Store(true)
+	_, err := f.mint(f.minter("pipeline"))
+	wantUncertain(t, err, f.file)
+	f.net.lose.Store(false)
+	frozen := clock()
+	clock = func() time.Time { return frozen.Add(RetryMaxDelay) }
+	calls := f.iss.calls.Load()
+	_, err = f.mint(f.minter("pipeline"))
+	ue := wantUncertain(t, err, f.file)
+	if !strings.Contains(ue.Cause, "does not answer mint retries") || ue.Retrying || !strings.Contains(err.Error(), "install a new parent") ||
+		f.iss.probes.Load() != 1 {
+		t.Fatalf("cause %q, probes %d", ue.Cause, f.iss.probes.Load())
+	}
+	if f.iss.calls.Load() != calls || f.iss.reused || f.iss.revoked || !f.marker() {
+		t.Fatalf("calls %d->%d reused %v revoked %v marker %v", calls, f.iss.calls.Load(), f.iss.reused, f.iss.revoked, f.marker())
+	}
+}
+
+// The mint id is fresh per rotation, sent as mint_id, kept in the marker while the outcome is unknown, and
+// reused (not replaced) by the retry.
+func TestMintIDOnTheWire(t *testing.T) {
+	f := newFixture(t)
+	var mu sync.Mutex
+	var seen []string
+	f.srv.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/token" {
+			r.Body = http.MaxBytesReader(w, r.Body, 4096)
+			_ = r.ParseForm()
+			mu.Lock()
+			seen = append(seen, r.PostForm.Get("mint_id"))
+			mu.Unlock()
+		}
+		f.iss.ServeHTTP(w, r)
+	})
+	for range 2 {
+		if _, err := f.mint(f.minter("pipeline")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(seen) != 2 || !mintIDRe.MatchString(seen[0]) || !strings.HasPrefix(seen[0], MintIDPrefix) || seen[0] == seen[1] {
+		t.Fatalf("mint ids on the wire: %d, distinct %v", len(seen), len(seen) == 2 && seen[0] != seen[1])
+	}
+	f.net.lose.Store(true)
+	_, err := f.mint(f.minter("pipeline"))
+	wantUncertain(t, err, f.file)
+	raw, _ := os.ReadFile(f.file + MarkerSuffix)
+	if !strings.Contains(string(raw), seen[2]) {
+		t.Fatal("the marker does not hold the mint id that was sent")
+	}
+	if info, _ := os.Stat(f.file + MarkerSuffix); info.Mode().Perm() != 0o600 {
+		t.Fatalf("marker mode %v", info.Mode().Perm())
+	}
+	if strings.Contains(err.Error(), seen[2]) || strings.Contains(f.logs.String(), seen[2]) {
+		t.Fatal("the mint id is in an error or a log line")
 	}
 }

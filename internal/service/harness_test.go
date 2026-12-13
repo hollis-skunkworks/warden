@@ -48,13 +48,25 @@ type harness struct {
 
 const iss = "https://warden.test"
 
-func newHarness(t *testing.T) *harness {
+func newHarness(t *testing.T) *harness { return newHarnessWith(t, harnessOptions{}) }
+
+// harnessOptions vary a harness: config changes, and a hook that runs on the fresh store before the
+// migrations (a migration rehearsal seeds an older schema there).
+type harnessOptions struct {
+	config        func(*service.Config)
+	beforeMigrate func(ctx context.Context, st *store.Store)
+}
+
+func newHarnessWith(t *testing.T, o harnessOptions) *harness {
 	t.Helper()
 	ctx := context.Background()
 	// WARDEN_TEST_DIALECT=postgres (with GOSTORE_TEST_PG_DSN) runs the whole suite on Postgres; CI does both.
 	st := storetest.SQLite(t)
 	if os.Getenv("WARDEN_TEST_DIALECT") == "postgres" {
 		st = storetest.Postgres(t)
+	}
+	if o.beforeMigrate != nil {
+		o.beforeMigrate(ctx, st)
 	}
 	fsys, root := storage.Migrations()
 	if err := migrate.UpStore(ctx, st, migrate.Source{FS: fsys, Root: root}); err != nil {
@@ -75,8 +87,12 @@ func newHarness(t *testing.T) *harness {
 	if err != nil {
 		t.Fatal(err)
 	}
+	cfg := service.Config{Issuer: iss, VerificationURI: "https://warden.test/v1/device"}
+	if o.config != nil {
+		o.config(&cfg)
+	}
 	svc, err := service.New(ctx, service.Options{Store: st, Keys: keys, Rules: rules, Approver: fake, DecisionKeys: fake.Keys(),
-		Config: service.Config{Issuer: iss, VerificationURI: "https://warden.test/v1/device"}, Now: clk.Now, Vault: &vault.Sealer{Active: kek}})
+		Config: cfg, Now: clk.Now, Vault: &vault.Sealer{Active: kek}})
 	if err != nil {
 		t.Fatal(err)
 	}

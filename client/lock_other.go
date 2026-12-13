@@ -2,8 +2,11 @@
 
 package client
 
-import "errors"
+import (
+	"context"
+	"errors"
+)
 
-func lockFile(string) (func(), error) {
+func lockFile(context.Context, string) (func(), error) {
 	return nil, errors.New("parent credential files need a unix host (advisory locks)")
 }

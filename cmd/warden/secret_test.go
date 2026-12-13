@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -175,7 +176,8 @@ func TestFetchFailsClosed(t *testing.T) {
 		t.Fatalf("missing required name: %v", err)
 	}
 	// A parent whose rotation is uncertain is never retried.
-	if !definite(&client.RotationUncertainError{}) || !definite(&client.ParentDeadError{}) || definite(errors.New("connection refused")) {
+	if !definite(&client.RotationUncertainError{}) || !definite(&client.ParentDeadError{}) || definite(errors.New("connection refused")) ||
+		definite(fmt.Errorf("wrapped: %w", &client.RotationUncertainError{Retrying: true})) {
 		t.Fatal("definite() misclassifies")
 	}
 }

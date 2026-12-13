@@ -3,6 +3,7 @@ package settings_test
 import (
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/hollis-labs/warden/internal/settings"
 )
@@ -32,5 +33,24 @@ func TestParseVault(t *testing.T) {
 	s, err := settings.Parse(map[string]any{"vault": map[string]any{"kek_file": "/k/new.key", "old_kek_files": []any{"/k/old.key"}}})
 	if err != nil || s.Vault.KEKFile != "/k/new.key" || len(s.Vault.OldKEKFiles) != 1 {
 		t.Fatalf("%v %+v", err, s.Vault)
+	}
+}
+
+func TestParseMintRetryWindow(t *testing.T) {
+	for raw, want := range map[any]time.Duration{nil: 0, "72h": 72 * time.Hour, "90m": 90 * time.Minute, "off": settings.MintRetryOff,
+		"0": settings.MintRetryOff, 0: settings.MintRetryOff, "720h": settings.MaxMintRetryWindow} {
+		block := map[string]any{}
+		if raw != nil {
+			block["mint_retry_window"] = raw
+		}
+		s, err := settings.Parse(block)
+		if err != nil || s.MintRetryWindow != want {
+			t.Errorf("mint_retry_window %v: got %v %v, want %v", raw, s.MintRetryWindow, err, want)
+		}
+	}
+	for _, raw := range []any{"-1h", "721h", "soon", 5, true} {
+		if _, err := settings.Parse(map[string]any{"mint_retry_window": raw}); err == nil || !strings.Contains(err.Error(), "warden.mint_retry_window") {
+			t.Errorf("mint_retry_window %v: want an error naming the key, got %v", raw, err)
+		}
 	}
 }

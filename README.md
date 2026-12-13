@@ -81,7 +81,7 @@ Endpoints:
 | `GET /.well-known/jwks.json` | open | Signing keys, active and in overlap |
 | `GET /.well-known/oauth-authorization-server` | open | RFC 8414 metadata |
 | `GET /v1/denylist` | open | `{jti,sub,sid}` with ETag, in the `libs/security/auth` format |
-| `POST /v1/token` | parent credential, device code or subject token | `refresh_token`, `urn:ietf:params:oauth:grant-type:token-exchange`, `urn:ietf:params:oauth:grant-type:device_code` |
+| `POST /v1/token` | parent credential, device code or subject token | `refresh_token` (optional `mint_id`), `urn:ietf:params:oauth:grant-type:token-exchange`, `urn:ietf:params:oauth:grant-type:device_code` |
 | `POST /v1/enroll`, `POST /v1/enroll/{id}/poll` | poll token | Anonymous enrollment for agents and apps |
 | `POST /v1/device/code` | open | RFC 8628 device authorization |
 | `/api/v1/...` | Warden token or owner key, with a scope per route | Requests, grants, families, whoami, plus owner-only device approval, disable, audit and key rotation |
@@ -96,6 +96,13 @@ Token rules (tests in `internal/service/tokens_test.go`):
   a live grant for.
 - **Parents rotate, and reuse revokes.** A refused mint does not spend the parent. A replayed parent
   revokes the family and denies every token the family minted.
+- **A lost rotation can be retried, once per mint id.** A refresh may carry a random `mint_id`. Presenting
+  the same spent parent again with the same `mint_id`, within `warden.mint_retry_window` (default 72h) and
+  before its successor was used, is the client retrying a rotation whose answer it lost. Warden answers it
+  with a fresh successor, makes the unused one spent and denies the lost token. Anything else is reuse: no
+  or another mint id, a used successor, past the window, or a superseded successor presented. A thief with a
+  spent parent but not its mint id gains nothing. `client.Minter` sends mint ids and retries by itself,
+  paced, after checking Warden's discovery document. See `docs/mint-retry-contract.md`.
 - **Short TTLs.** 15 or 60 minutes. A token never outlives its grant or its family. Parents go idle after
   30 days, and a family ends after 90.
 - **Revocation.** Revoking a grant, a family or a principal denies every live token it covers.
@@ -150,6 +157,7 @@ subject token. Warden stores no secret in plaintext, logs none and returns none 
 
 - `docs/runbook.md`: configuration, keys, backup, Gatecrasher wiring and the pilot.
 - `docs/gatecrasher-contract.md`: the approval contract with Gatecrasher.
+- `docs/mint-retry-contract.md`: `mint_id` and idempotent rotation retries, for client implementations.
 - `docs/identity-bootstrap.md`: how the owner is created offline.
 - `SECURITY.md`, `CONTRIBUTING.md`, `AGENTS.md`.
 
