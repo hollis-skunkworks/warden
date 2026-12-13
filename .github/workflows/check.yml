@@ -11,6 +11,7 @@ concurrency:
 jobs:
   test:
     runs-on: [self-hosted, build]
+    timeout-minutes: 40
     defaults:
       run:
         working-directory: .
@@ -23,7 +24,9 @@ jobs:
       - uses: actions/setup-go@v6
         with:
           go-version-file: go.mod
-          cache-dependency-path: go.sum
+          # The self-hosted builders keep Go's module and build caches on disk; saving them to the Actions
+          # cache tars tens of GB and has hung the post step for hours.
+          cache: false
       - run: go vet ./...
       - name: pins match the Substrate BOM
         run: go run github.com/hollis-labs/substrate/cmd/substrate pins check --app .
@@ -48,6 +51,7 @@ jobs:
     # The service layer's suite again on Postgres (the BOM's ci.postgres_image); the store and its tests are
     # dialect-neutral, and the two migration directories must stay in parity.
     runs-on: [self-hosted, build]
+    timeout-minutes: 30
     services:
       postgres:
         image: postgres:17
@@ -68,5 +72,7 @@ jobs:
       - uses: actions/setup-go@v6
         with:
           go-version-file: go.mod
-          cache-dependency-path: go.sum
+          # The self-hosted builders keep Go's module and build caches on disk; saving them to the Actions
+          # cache tars tens of GB and has hung the post step for hours.
+          cache: false
       - run: go test -race -count=1 ./internal/service/
