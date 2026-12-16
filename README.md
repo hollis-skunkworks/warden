@@ -19,6 +19,9 @@ the one issuer of their tokens. It does four things:
 
 Status: experimental, milestone 1 (the core). Deployed for the owner's fleet; see `docs/runbook.md`.
 
+See the [proposal for actor credentials](docs/actor-launch-identity.md) for per-launch grants,
+correlation and session shutdown.
+
 ## What Warden is not
 
 - **Not an approval UI.** Warden never asks a person anything. Approvals are delivered and decided in
