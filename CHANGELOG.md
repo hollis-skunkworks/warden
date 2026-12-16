@@ -11,6 +11,8 @@ refuses a tag whose CHANGELOG has no heading for it.
 
 ### Added
 
+- [Design proposal for per-launch actor credentials](docs/actor-launch-identity.md), covering
+  policy, correlation, revocation and migration. No runtime changes.
 - Recovery from a rotation with an unknown outcome, without an operator. The client sends a random
   `mint_id` with each `refresh_token` grant (an optional form field; clients that send none behave as
   before) and keeps it in the in-flight marker. Warden stores its hash with the rotation (migration 00004:
