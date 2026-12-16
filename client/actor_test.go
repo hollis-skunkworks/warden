@@ -99,7 +99,7 @@ func newHolder(t *testing.T, f *fakeWarden) (*ActorHolder, string) {
 	return &ActorHolder{
 		Client: &Client{BaseURL: srv.URL}, Agent: &Minter{Client: &Client{BaseURL: srv.URL}, ParentFile: agent, Audience: "warden"},
 		ParentSub: "agent:launcher", Sub: "session:s1", StateDir: filepath.Join(dir, "state"),
-		TokenFile: filepath.Join(dir, "ops.token"), StatusFile: filepath.Join(dir, "status.json"),
+		TokenFile: filepath.Join(dir, "out", "ops.token"), StatusFile: filepath.Join(dir, "out", "status.json"),
 	}, dir
 }
 

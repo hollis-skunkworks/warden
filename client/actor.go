@@ -120,8 +120,14 @@ func (h *ActorHolder) Ensure(ctx context.Context) error {
 	if err := h.validate(); err != nil {
 		return err
 	}
-	if err := os.MkdirAll(h.StateDir, 0o700); err != nil {
-		return err
+	dirs := []string{h.StateDir, filepath.Dir(h.TokenFile)}
+	if h.StatusFile != "" {
+		dirs = append(dirs, filepath.Dir(h.StatusFile))
+	}
+	for _, d := range dirs {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			return err
+		}
 	}
 	if _, err := os.Stat(h.parentFile()); err == nil {
 		return nil
