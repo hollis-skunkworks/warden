@@ -466,3 +466,26 @@ or a later budget can single them out. The owner grants seats directly (owner-di
 ```sh
 warden request --token-file owner.key --principal agent:<seat> --audience <audience> --scope <audience>.read,<audience>.generate
 ```
+
+## Launched actors: `warden actor hold`
+
+A launcher (Seat Host) runs one `warden actor hold` per launched session, outside the model
+([design](actor-access-renewal.md)). The launcher is an enrolled **agent** with its own parent credential.
+
+```sh
+warden actor hold --url https://warden.example --credential LAUNCHER.parent \
+  --sub session:<id> --parent agent:<launcher> --state-dir DIR --token-out DIR/ops.token --status-file DIR/status.json
+```
+
+- First run enrolls `session:<id>` under the launcher with audience `ops`, scopes `ops.read ops.write`
+  (`--audience`, `--scope`) for `--grant-ttl` (default 24h). The default rules make this ground tier: the
+  launcher is the session's parent (`enroll-own-session`). A custom `policy_file` must keep that rule or an
+  equivalent, or the enrollment waits for an approver and the holder fails after two minutes.
+- The session's parent credential lives in `--state-dir/session.parent` (0700 directory) and rotates on
+  every mint under the usual lock and retry contract. The model gets only `--token-out`, a short access
+  token (15 minutes), replaced atomically before expiry.
+- `--status-file` holds `{sub, family, jti, first_jti, expires_at, seq, state}`: identifiers only. Record
+  `first_jti` as the Registry correlation's `token_jti`.
+- SIGTERM or SIGINT revokes the session's family (every outstanding token is denied by `sid` on the
+  deny-list; Ops honours that within its refresh window), removes the token file and exits. A sibling
+  session has its own family and is unaffected. `--once` issues one token and exits.
