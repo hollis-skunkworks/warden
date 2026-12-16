@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -52,14 +53,15 @@ func (f *fakeWarden) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		var in EnrollInput
 		_ = json.NewDecoder(r.Body).Decode(&in)
 		f.enrolled = append(f.enrolled, in)
-		_, _ = w.Write([]byte(`{"enrollment_id":"enr_1","status":"pending","tier":"` + f.tier + `","poll_token":"poll","interval":1}`))
+		_ = json.NewEncoder(w).Encode(map[string]any{"enrollment_id": "enr_1", "status": "pending", "tier": f.tier, "poll_token": "poll", "interval": 1})
 	case strings.HasSuffix(r.URL.Path, "/poll"):
 		if f.tier != "ground" {
 			_, _ = w.Write([]byte(`{"status":"pending"}`))
 			return
 		}
-		_, _ = w.Write([]byte(`{"status":"delivered","sub":"s","refresh_token":"` + f.next(f.enrolled[0].Sub) + `"}`))
+		_ = json.NewEncoder(w).Encode(map[string]any{"status": "delivered", "sub": "s", "refresh_token": f.next(f.enrolled[0].Sub)})
 	case r.URL.Path == "/v1/token":
+		r.Body = http.MaxBytesReader(w, r.Body, 4096)
 		_ = r.ParseForm()
 		sub, ok := f.parents[r.Form.Get("refresh_token")]
 		if !ok {
@@ -72,7 +74,7 @@ func (f *fakeWarden) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		f.minted = append(f.minted, sub+" "+aud+" "+r.Form.Get("scope"))
 		exp := time.Now().Add(15 * time.Minute)
 		_ = json.NewEncoder(w).Encode(map[string]any{
-			"access_token": jwt(map[string]any{"jti": "jti-" + string(rune('a'+len(f.minted))), "sid": "fam_1", "par": "fam_1", "aud": aud}),
+			"access_token": jwt(map[string]any{"jti": "jti-" + strconv.Itoa(len(f.minted)), "sid": "fam_1", "par": "fam_1", "aud": aud}),
 			"expires_at":   exp, "aud": aud, "refresh_token": f.next(sub), "grant": "grt_1"})
 	case strings.HasPrefix(r.URL.Path, "/api/v1/families/") && strings.HasSuffix(r.URL.Path, "/revoke"):
 		f.revoked = append(f.revoked, strings.Split(r.URL.Path, "/")[4])
