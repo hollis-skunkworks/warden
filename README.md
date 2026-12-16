@@ -22,6 +22,9 @@ Status: experimental, milestone 1 (the core). Deployed for the owner's fleet; se
 See the [proposal for actor credentials](docs/actor-launch-identity.md) for per-launch grants,
 correlation and session shutdown.
 
+The [follow-up proposal](docs/actor-access-renewal.md) covers subscription launches, direct Ops
+authentication and transparent renewal.
+
 ## What Warden is not
 
 - **Not an approval UI.** Warden never asks a person anything. Approvals are delivered and decided in

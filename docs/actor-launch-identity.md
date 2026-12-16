@@ -2,6 +2,9 @@
 
 **Proposed design for review.** This note changes no grants, tokens, endpoints or deployment settings.
 
+See [subscription launches and actor access](actor-access-renewal.md) for the updated
+launch, direct authentication, renewal and closure requirements.
+
 A recipe describes what a worker can do. An actor is one invocation of that recipe for a job.
 Running the same recipe twice creates two independent sessions. Ending either session must
 leave the other one working. A lead role, display name or workstream ID confers no authority.
@@ -17,7 +20,7 @@ logical key resolve to the same canonical workstream across clients. Separate au
 remain isolated. Anonymous calls fail. Registration grants no publication, editing or administrative
 rights. This requires a Registry change wherever an application binding is mandatory.
 
-**Managed launch.** Ops or another launch client can automate the same calls. The enrolled agent
+**Managed launch.** Ops coordinates subscription launches. The enrolled agent
 uses its own authenticated Registry identity to ensure the workstream, then registers the launch
 correlation with the run and session references. It reuses any existing IDs. If Registry is unavailable,
 retry the request without inventing IDs or releasing an untracked managed launch. An application
@@ -33,7 +36,8 @@ A recipe cannot grant itself that power.
 1. Resolve the policy records in Registry. The policy engine checks the requested action,
    resources, conditions and standing approvals. Pin the revisions and decision evidence.
    Reject an unverified recipe, a conflicting rule or a request outside these bounds.
-2. For each audience, intersect the requested scopes with the recipe, applicable policy and
+2. Start with a broad baseline of ordinary scopes plus role-specific scopes from the recipe.
+   For each audience, intersect that set with the requested scopes, applicable policy and
    approved grant ceiling. Require the full requested set to fit. Pass an explicit nonempty
    list to Warden. An omitted scope list can select everything on the matching grant today.
    Enforce resource restrictions at the service even when two resources share a scope.
@@ -43,10 +47,10 @@ A recipe cannot grant itself that power.
    Preapproved actions inside the fixed floors need no new human step or grant request by
    the actor. A policy record cannot lower a [fixed floor](../internal/policy/policy.go).
 4. The proposed Ops policy check returns the decision, reason, policy revision, applicable
-   runbook and missing scope or gate. Verify the live token and recheck policy at the action.
-   A prior check is advisory. Enforce irreversible and outward-facing actions at the tool or
-   service, spend against the applicable budget before charging, and credential operations in
-   Warden. For elevated and critical requests that require a new approval, verify a signed
+   runbook and missing scope or gate. Verify the token and recheck policy at the action.
+   A prior check is advisory. Apply recovery safeguards to destructive or irreversible changes
+   and obtain a budget decision before excess spend. For elevated and critical credential
+   requests that require a new approval, verify a signed
    [Gatecrasher decision](gatecrasher-contract.md) before proceeding.
 
 For example, an approved job can read a report and has no export permission. The actor gets
@@ -60,8 +64,9 @@ distinct family and a child correlation. Record the link to its parent and evalu
 independently within the delegator's authority. Keep rotating parents in a trusted credential
 manager outside the worker, serialize refreshes and follow the [mint retry contract](mint-retry-contract.md).
 
-Mint one short-lived access token per audience when needed. Cap its lifetime at the earliest
-of Warden's session limit (15 minutes by default), grant expiry, family expiry, policy expiry
+Mint one access token per audience when needed. Use short lifetimes with transparent renewal
+or the reviewed lease-bound fallback. Cap lifetime at the earliest of Warden's configured
+session limit (15 minutes by default), grant expiry, family expiry, policy expiry
 and launch lease expiry. Renew only while the session is active and the current policy still
 allows the action. Restrict minting, refresh and exchange to the same bounds. On a lost
 response, recover the original launch binding before issuing another family.
@@ -91,10 +96,9 @@ The reaper needs a narrowly scoped way to close the recorded launch. Today's fam
 is restricted to the principal itself or an administrator. Do not give a launcher admin access.
 
 [Family revocation](../internal/service/tokens.go) already denies outstanding tokens by `sid`.
-A verifier polling a deny-list can still accept a token until its next refresh. To guarantee
-session-end denial, require a current session check for managed tokens at admission and before
-committing a side effect. Deny when state cannot be verified. Cancel active streams and queued
-work on closure. A service relying only on cached JWT verification cannot claim this guarantee.
+Pure reads use cached verification and may continue until invalidation or token expiry. Check
+live session state before writes and other effects, including deferred execution. Never commit
+an effect when session state cannot be verified. Cancel active streams and queued work on closure.
 
 ## Migrate one audience at a time
 
@@ -103,17 +107,18 @@ work on closure. A service relying only on cached JWT verification cannot claim 
    seat tokens, gateway-only identity, API keys and unverified services as migration gaps.
 2. Map legacy identities and grants to reviewed recipes and policies. Compare decisions in
    shadow, including denials. Never copy a long-lived grant into a new recipe by default.
-3. Pilot a single audience. Validate issuer, signature, audience, expiry, scopes and session
-   state. Exercise a direct independent caller separately. Keep legacy traffic identifiable
-   during migration. Never retry a rejected managed token with a broader legacy credential.
+3. Pilot Ops first and Artifacts second. Validate issuer, signature, audience, expiry, scopes
+   and revocation behavior by operation. Exercise a direct independent caller separately.
+   Keep legacy traffic identifiable during migration. Never retry a rejected managed token
+   with a broader legacy credential.
 4. After parity and closure tests pass, drain legacy sessions and revoke superseded grants.
    On regression pause new launches, close affected families and restore the last verified
    configuration for still-authorized callers. Revoked credentials stay revoked.
 
-**Acceptance tests for rollout.** Repeat direct registration from an app and an agent with
-all orchestration clients absent. Verify canonical reuse within a domain, isolation between
-domains, conflict detection and anonymous rejection. Launch two actors from the same recipe, trace an allowed action through a token
-rotation, and reject a wrong audience, a widened scope and a withdrawn policy. Kill one worker
-during a verifier refresh delay. Its old token, renewal and queued action must fail immediately
-after closure while its sibling still succeeds. Confirm every action joins to one correlation
-and the audit contains no credential material.
+**Acceptance tests for rollout.** Repeat direct registration from an app and an agent with all
+orchestration clients absent. Verify canonical reuse within a domain, isolation between domains,
+conflict detection and anonymous rejection. Launch two actors from the same recipe, trace an
+allowed action through a token rotation, and reject a wrong audience, a widened scope and a
+withdrawn policy. Kill one worker during a verifier refresh delay. Its renewal and queued
+effects must stop on closure. Verify the bounded read window while its sibling still succeeds.
+Confirm every action joins to one correlation and the audit contains no credential material.

@@ -11,6 +11,8 @@ refuses a tag whose CHANGELOG has no heading for it.
 
 ### Added
 
+- [Follow-up design for subscription launches and actor access](docs/actor-access-renewal.md),
+  including cached reads and live checks for side effects.
 - [Design proposal for per-launch actor credentials](docs/actor-launch-identity.md), covering
   policy, correlation, revocation and migration. No runtime changes.
 - Recovery from a rotation with an unknown outcome, without an operator. The client sends a random
