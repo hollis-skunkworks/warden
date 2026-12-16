@@ -12,9 +12,10 @@ leave the other one working. A lead role, display name or workstream ID confers 
 workstream and register a correlation. Registry issues both IDs. A caller supplies its own stable
 session and run references and retries with the same idempotency key. Registry derives attribution
 from the authenticated principal. It must accept these operations without a dispatcher, launcher,
-task, Ops call or managed session. The same project and logical key resolve to the same canonical
-workstream across clients. Anonymous calls fail. Registration grants no publication, editing or
-administrative rights. This requires a Registry change wherever an application binding is mandatory.
+task, Ops call or managed session. Within the same Registry identity domain, the same project and
+logical key resolve to the same canonical workstream across clients. Separate authority namespaces
+remain isolated. Anonymous calls fail. Registration grants no publication, editing or administrative
+rights. This requires a Registry change wherever an application binding is mandatory.
 
 **Managed launch.** Ops or another launch client can automate the same calls. The enrolled agent
 uses its own authenticated Registry identity to ensure the workstream, then registers the launch
@@ -110,8 +111,8 @@ work on closure. A service relying only on cached JWT verification cannot claim 
    configuration for still-authorized callers. Revoked credentials stay revoked.
 
 **Acceptance tests for rollout.** Repeat direct registration from an app and an agent with
-all orchestration clients absent. Verify canonical reuse, conflict detection and anonymous
-rejection. Launch two actors from the same recipe, trace an allowed action through a token
+all orchestration clients absent. Verify canonical reuse within a domain, isolation between
+domains, conflict detection and anonymous rejection. Launch two actors from the same recipe, trace an allowed action through a token
 rotation, and reject a wrong audience, a widened scope and a withdrawn policy. Kill one worker
 during a verifier refresh delay. Its old token, renewal and queued action must fail immediately
 after closure while its sibling still succeeds. Confirm every action joins to one correlation
