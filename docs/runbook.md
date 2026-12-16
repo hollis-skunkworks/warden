@@ -486,6 +486,9 @@ warden actor hold --url https://warden.example --credential LAUNCHER.parent \
   token (15 minutes), replaced atomically before expiry.
 - `--status-file` holds `{sub, family, jti, first_jti, expires_at, seq, state}`: identifiers only. Record
   `first_jti` as the Registry correlation's `token_jti`.
-- SIGTERM or SIGINT revokes the session's family (every outstanding token is denied by `sid` on the
-  deny-list; Ops honours that within its refresh window), removes the token file and exits. A sibling
-  session has its own family and is unaffected. `--once` issues one token and exits.
+- SIGTERM or SIGINT stops renewal and removes the token file; the session keeps its credentials, so a launcher
+  that restarts can start the holder again. `--revoke-on-stop` also revokes. A closed session is ended with
+  `warden actor revoke --sub session:<id> --state-dir DIR --status-file FILE`, which uses only the session's
+  own parent: it revokes the family (every outstanding token is denied by `sid` on the deny-list; Ops honours
+  that within its refresh window). A sibling session has its own family and is unaffected. `--once` issues
+  one token and exits.

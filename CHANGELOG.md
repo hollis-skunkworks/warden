@@ -16,7 +16,7 @@ refuses a tag whose CHANGELOG has no heading for it.
   (`ops.read`, `ops.write`; ground tier under the default rules), keeps the session's rotating parent outside
   the model, keeps a file holding a live `aud=ops` access token renewed at two thirds of its life, writes the
   first and current token ids to a status file (for the Registry correlation's `token_jti`), and revokes the
-  session's family when stopped.
+  session's family on `warden actor revoke` (or `--revoke-on-stop`).
 - [Follow-up design for subscription launches and actor access](docs/actor-access-renewal.md),
   including cached reads and live checks for side effects.
 - [Design proposal for per-launch actor credentials](docs/actor-launch-identity.md), covering

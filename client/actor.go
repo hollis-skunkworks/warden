@@ -43,12 +43,16 @@ type ActorHolder struct {
 	// TokenTTL is the access token's lifetime; 0: Warden's default for a session (15 minutes).
 	TokenTTL time.Duration
 	// StateDir holds the session parent credential (<StateDir>/session.parent), 0700.
-	StateDir   string
-	TokenFile  string
-	StatusFile string
-	Purpose    string
-	Evidence   map[string]string
-	Log        *slog.Logger
+	StateDir string
+	// RevokeOnStop revokes the session's family when Run stops. Off by default: a launcher that restarts
+	// stops its holders too, and the session must keep its credentials. Revoke a closed session with
+	// RevokeFromStatus (warden actor revoke).
+	RevokeOnStop bool
+	TokenFile    string
+	StatusFile   string
+	Purpose      string
+	Evidence     map[string]string
+	Log          *slog.Logger
 	// Now and Sleep are test seams.
 	Now   func() time.Time
 	Sleep func(ctx context.Context, d time.Duration) error
@@ -204,8 +208,8 @@ func (h *ActorHolder) Issue(ctx context.Context, prev ActorStatus) (ActorStatus,
 	return st, nil
 }
 
-// Run issues, then renews at two thirds of each token's life, until ctx ends. It then revokes the
-// session's family (the lease ended: no refresh, no new tokens) and removes the token file.
+// Run issues, then renews at two thirds of each token's life, until ctx ends. It then removes the token
+// file (and revokes the session's family if RevokeOnStop).
 // A failed issuance is retried with backoff; the model sees a stale token expire, never a prompt.
 func (h *ActorHolder) Run(ctx context.Context) error {
 	h.defaults()
@@ -234,11 +238,34 @@ func (h *ActorHolder) Run(ctx context.Context) error {
 			break
 		}
 	}
+	_ = os.Remove(h.TokenFile)
+	if !h.RevokeOnStop {
+		return nil
+	}
 	rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 20*time.Second)
 	defer cancel()
-	rerr := h.Revoke(rctx, st)
-	_ = os.Remove(h.TokenFile)
-	return rerr
+	return h.Revoke(rctx, st)
+}
+
+// RevokeFromStatus revokes the family recorded in StatusFile: the closure of a session whose holder has
+// already stopped. It needs only the session's own parent in StateDir. A session that was never issued
+// a token has nothing to revoke.
+func (h *ActorHolder) RevokeFromStatus(ctx context.Context) error {
+	h.defaults()
+	b, err := os.ReadFile(h.StatusFile)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	} else if err != nil {
+		return err
+	}
+	var st ActorStatus
+	if err := json.Unmarshal(b, &st); err != nil {
+		return fmt.Errorf("status file: %w", err)
+	}
+	if st.State == "revoked" {
+		return nil
+	}
+	return h.Revoke(ctx, st)
 }
 
 // Revoke revokes the session's credential family, denying every outstanding token by sid.

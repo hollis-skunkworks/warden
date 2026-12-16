@@ -147,7 +147,7 @@ func TestActorHolderIssuesAndRevokes(t *testing.T) {
 	}
 }
 
-func TestActorHolderRunRenewsAndRevokesOnStop(t *testing.T) {
+func TestActorHolderRunRenewsAndStopsWithoutRevoking(t *testing.T) {
 	f := &fakeWarden{parents: map[string]string{}, tier: "ground"}
 	h, _ := newHolder(t, f)
 	ctx, cancel := context.WithCancel(context.Background())
@@ -165,8 +165,15 @@ func TestActorHolderRunRenewsAndRevokesOnStop(t *testing.T) {
 	if n := countPrefix(f.minted, "session:s1 ops"); n != 3 {
 		t.Fatalf("ops tokens minted = %d, want 3 (%v)", n, f.minted)
 	}
-	if len(f.revoked) != 1 {
-		t.Fatalf("revoked = %v", f.revoked)
+	if len(f.revoked) != 0 {
+		t.Fatalf("a stop revoked the family: %v", f.revoked)
+	}
+	// The closure is a separate step, from the status file alone.
+	if err := h.RevokeFromStatus(context.Background()); err != nil || len(f.revoked) != 1 || f.revoked[0] != "fam_1" {
+		t.Fatalf("revoke = %v %v", f.revoked, err)
+	}
+	if err := h.RevokeFromStatus(context.Background()); err != nil || len(f.revoked) != 1 {
+		t.Fatalf("second revoke = %v %v", f.revoked, err) // already revoked: nothing sent
 	}
 	if _, err := os.Stat(h.TokenFile); !os.IsNotExist(err) {
 		t.Fatal("token file survived the close")
