@@ -21,6 +21,30 @@ rules:
     self: true
     tier: ground
 
+  # The MCP gateway (S18). Agents, sessions and apps reach it the same way: Warden verifies the token, the
+  # scopes name the upstream, and the gateway records every call. Only the caller's own principal (self); the
+  # fixed floors still send admin or wildcard scopes, user/* data and other principals to the owner.
+  # mcp-gateway.machine (read-write machine tools) is deliberately not listed: it stays critical. A write scope
+  # is listed only for an upstream whose tools cannot hard-delete (ops); add another upstream's
+  # mcp-gateway.<id>.write here only once its delete is soft. Add read scopes for each upstream you configure.
+  - id: gateway-use
+    description: agents, sessions and apps use the MCP gateway for themselves, up to 30 days per grant
+    kinds: [agent, session, app]
+    audience: mcp-gateway
+    scopes:
+      - mcp-gateway.use
+      - mcp-gateway.ops.read
+      - mcp-gateway.ops.write
+      - mcp-gateway.shared-services.read
+      - mcp-gateway.registry.read
+      - mcp-gateway.caster.read
+      - mcp-gateway.torque.read
+      - mcp-gateway.tesseract.read
+      - mcp-gateway.cerberus.read
+    max_ttl: 720h
+    self: true
+    tier: ground
+
   - id: read-scopes
     description: read-only scopes on any app for the caller itself, up to 30 days
     kinds: [agent, session, app, machine]

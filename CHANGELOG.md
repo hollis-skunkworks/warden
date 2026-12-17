@@ -11,6 +11,11 @@ refuses a tag whose CHANGELOG has no heading for it.
 
 ### Added
 
+- Default rule `gateway-use` (S18): agents, sessions and apps get `mcp-gateway.use` and per-upstream read
+  scopes (and `mcp-gateway.ops.write`) for themselves at ground tier, up to 30 days, so an app reaches the MCP
+  gateway the way an agent does, with no owner card. `mcp-gateway.machine`, other upstreams' write scopes,
+  admin or wildcard scopes, user/* data, other principals and device sign-ins are unchanged (critical or
+  not ground). See docs/runbook.md "MCP gateway access".
 - `warden actor hold` and `client.ActorHolder`: the trusted holder a launcher (Seat Host) runs beside each
   launched session. It enrolls the session principal under the launcher agent with the Ops baseline
   (`ops.read`, `ops.write`; ground tier under the default rules), keeps the session's rotating parent outside

@@ -111,3 +111,60 @@ func TestSeatDirectFloor(t *testing.T) {
 		}
 	}
 }
+
+// S18: an app reaches the MCP gateway the way an agent does, for itself, at ground tier; the machine,
+// admin, wildcard and other-principal cases and write scopes of an upstream that is not listed stay with the owner.
+func TestGatewayUse(t *testing.T) {
+	r, err := policy.Default()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ttl := 30 * 24 * time.Hour
+	req := func(kind, who string, scopes ...string) policy.Facts {
+		return policy.Facts{Action: policy.ActionGrant, Principal: who, Kind: kind, Requester: who, Audience: "mcp-gateway", Scopes: scopes, TTL: ttl}
+	}
+	for _, kind := range []string{"agent", "session", "app"} {
+		who := kind + ":x"
+		for _, scopes := range [][]string{
+			{"mcp-gateway.use"},
+			{"mcp-gateway.use", "mcp-gateway.registry.read", "mcp-gateway.ops.read", "mcp-gateway.ops.write"},
+		} {
+			if v := r.Classify(req(kind, who, scopes...)); v.Tier != policy.Ground || v.Rule != "gateway-use" {
+				t.Errorf("%s %v: %+v, want ground by gateway-use", kind, scopes, v)
+			}
+		}
+	}
+	// Not ground: machine access, an unlisted upstream's write scope, a long grant, a scope riding along.
+	for name, f := range map[string]policy.Facts{
+		"machine":        req("app", "app:x", "mcp-gateway.use", "mcp-gateway.machine"),
+		"registry write": req("app", "app:x", "mcp-gateway.use", "mcp-gateway.registry.write"),
+		"unknown":        req("app", "app:x", "mcp-gateway.use", "mcp-gateway.anything.read"),
+		"service kind":   req("machine", "machine:x", "mcp-gateway.use"),
+	} {
+		if v := r.Classify(f); v.Tier == policy.Ground {
+			t.Errorf("%s: %+v must not be ground", name, v)
+		}
+	}
+	long := req("app", "app:x", "mcp-gateway.use")
+	long.TTL = 31 * 24 * time.Hour
+	if v := r.Classify(long); v.Tier == policy.Ground {
+		t.Errorf("over max_ttl: %+v", v)
+	}
+	// The floors still win, whatever the rule says.
+	other := req("app", "app:x", "mcp-gateway.use")
+	other.Requester = "app:y"
+	for name, f := range map[string]policy.Facts{
+		"another principal": other,
+		"admin":             req("app", "app:x", "mcp-gateway.admin"),
+		"wildcard":          req("app", "app:x", "mcp-gateway.*"),
+		"user data":         req("app", "app:x", "mcp-gateway.user/chrispian"),
+	} {
+		if v := r.Classify(f); v.Tier != policy.Critical || !strings.HasPrefix(v.Rule, "floor:") {
+			t.Errorf("%s: %+v, want a critical floor", name, v)
+		}
+	}
+	// Enrolling the app stays what it was: an approver confirms it.
+	if v := r.Classify(policy.Facts{Action: policy.ActionEnroll, Principal: "app:n", Kind: "app"}); v.Tier != policy.Elevated {
+		t.Errorf("enroll: %+v", v)
+	}
+}

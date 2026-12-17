@@ -281,6 +281,30 @@ fingerprint (it keeps a full hash today).
 
 Rollback: revoke the grant (`warden grants revoke`) and switch Surface back to its hand-issued key.
 
+## MCP gateway access (agents, sessions and apps)
+
+The default rule `gateway-use` (`internal/policy/default-rules.yaml`) makes a request for the MCP gateway
+ground tier for the caller's own principal, whatever its kind (agent, session, app): `mcp-gateway.use`, plus
+`mcp-gateway.<upstream>.read` for the listed upstreams and `mcp-gateway.ops.write`. The gateway verifies the
+token (signature, audience `mcp-gateway`, expiry, this service's deny-list) and records every call; the scopes
+name what the caller may reach. Stays with the owner: `mcp-gateway.machine`, admin or wildcard scopes, user/*
+data, a request for another principal, device sign-ins, and a write scope of any upstream not listed in the
+rule. Add `mcp-gateway.<id>.read` for each upstream you configure; add a `.write` only when that upstream
+cannot hard-delete.
+
+An app, once enrolled (enrollment is unchanged: `enroll-workload`, an approver confirms), connects itself:
+
+```sh
+warden request --credential ~/.config/<app>/warden.token --audience mcp-gateway \
+  --scope mcp-gateway.use,mcp-gateway.ops.read
+warden token   --credential ~/.config/<app>/warden.token --audience mcp-gateway
+```
+
+In the live rules file, put the same rule before any rule that sends `mcp-gateway` requests elsewhere, or
+add `app` to the `kinds` of the existing agent rule for `mcp-gateway`. Restart Warden to load it. Rollback:
+remove the rule (or the `app` kind) and restart; revoke what was granted with
+`warden grants revoke <grant> --reason ...` (live tokens are denied at once).
+
 ## Delegated enrollment (an intermediary such as the Registry)
 
 An intermediary can enroll principals for the subjects it onboards: with its own Warden token, it calls
