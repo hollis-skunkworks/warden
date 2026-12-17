@@ -77,7 +77,7 @@ func printJSON(cmd *cobra.Command, v any) error {
 }
 
 func clientCommands() []*cobra.Command {
-	return []*cobra.Command{requestCmd(), grantsCmd(), tokenCmd(), enrollCmd(), deviceCmd(), devCmd(), whoamiCmd(), seatCmd(), connectCmd(), secretCmd()}
+	return []*cobra.Command{requestCmd(), grantsCmd(), tokenCmd(), enrollCmd(), deviceCmd(), devCmd(), whoamiCmd(), seatCmd(), connectCmd(), secretCmd(), actorCmd()}
 }
 
 func requestCmd() *cobra.Command {

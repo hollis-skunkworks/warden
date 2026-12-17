@@ -11,6 +11,12 @@ refuses a tag whose CHANGELOG has no heading for it.
 
 ### Added
 
+- `warden actor hold` and `client.ActorHolder`: the trusted holder a launcher (Seat Host) runs beside each
+  launched session. It enrolls the session principal under the launcher agent with the Ops baseline
+  (`ops.read`, `ops.write`; ground tier under the default rules), keeps the session's rotating parent outside
+  the model, keeps a file holding a live `aud=ops` access token renewed at two thirds of its life, writes the
+  first and current token ids to a status file (for the Registry correlation's `token_jti`), and revokes the
+  session's family on `warden actor revoke` (or `--revoke-on-stop`).
 - [Follow-up design for subscription launches and actor access](docs/actor-access-renewal.md),
   including cached reads and live checks for side effects.
 - [Design proposal for per-launch actor credentials](docs/actor-launch-identity.md), covering
