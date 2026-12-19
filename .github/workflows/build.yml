@@ -11,7 +11,7 @@ jobs:
     uses: hollis-labs/substrate/.github/workflows/go-app-build.yml@e450ffef1808fa3040ede50d758cd1190a7abab1
     with:
       working_directory: .
-      targets: '["linux/amd64"]'
+      targets: '["linux/amd64","darwin/arm64"]'
       app: warden
       main_pkg: ./cmd/warden
       test_cmd: "go vet ./... && go test -race -count=1 ./..."
